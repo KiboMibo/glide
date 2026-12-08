@@ -3,9 +3,6 @@
 
 //! Defines the [`LayoutManager`] actor.
 
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,7 +11,6 @@ use redact::Secret;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, warn};
 
-use crate::actor::app::{WindowId, pid_t};
 use crate::collections::{BTreeExt, BTreeSet, HashMap, HashSet};
 use crate::config::{Config, NewWindowPlacement, ScrollConfig, WindowRule, WindowRuleConditions};
 use crate::model::scratchpad::{
@@ -25,8 +21,10 @@ use crate::model::{
     ContainerKind, Direction, LayoutId, LayoutKind, LayoutTree, NodeId, Orientation,
     SpaceLayoutMapping,
 };
+use crate::sys::app::pid_t;
 use crate::sys::geometry::{CGRectDef, CGRectExt, CGSizeExt};
 use crate::sys::screen::SpaceId;
+use crate::sys::window_server::WindowId;
 
 #[allow(dead_code)]
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -42,12 +40,15 @@ pub enum LayoutCommand {
     ToggleOrientation,
     Group(Orientation),
     Ungroup,
+    Balance,
     ToggleFocusFloating,
     ToggleWindowFloating,
     ToggleFullscreen,
     Resize {
-        #[serde(rename = "direction")]
-        direction: Direction,
+        /// The edge to move. Omit to resize along whichever axis the
+        /// container lays its children out on.
+        #[serde(rename = "direction", default)]
+        direction: Option<Direction>,
         #[serde(default = "default_resize_percent")]
         percent: f64,
     },
@@ -82,7 +83,7 @@ pub enum LayoutEvent {
         removed: Option<SpaceId>,
         info: LayoutWindowInfo,
     },
-    WindowFocused(Vec<SpaceId>, WindowId),
+    WindowFocused(Vec<SpaceId>, WindowId, bool),
     WindowResized {
         wid: WindowId,
         old_frame: CGRect,
@@ -96,6 +97,13 @@ pub enum LayoutEvent {
         frame: CGRect,
     },
     SpaceExposed(SpaceId, CGSize),
+    /// On the bar of a group on `space_id`, the tab showing `tab` was dragged to
+    /// the position of the tab showing `onto`.
+    GroupTabMoved {
+        space_id: SpaceId,
+        tab: WindowId,
+        onto: WindowId,
+    },
     MouseMovedOverWindow {
         over: (SpaceId, WindowId),
         current_main: Option<(SpaceId, WindowId)>,
@@ -156,6 +164,7 @@ impl LayoutCommand {
             | ToggleOrientation
             | Group(_)
             | Ungroup
+            | Balance
             | Resize { .. }
             | CycleColumnWidth
             | ToggleColumnTabbed => true,
@@ -165,35 +174,6 @@ impl LayoutCommand {
             | FocusNext | FocusPrev => false,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ResizeEdge(u8);
-
-impl ResizeEdge {
-    const LEFT: u8 = 0b0001;
-    const RIGHT: u8 = 0b0010;
-    const TOP: u8 = 0b0100;
-    const BOTTOM: u8 = 0b1000;
-
-    fn has_horizontal(self) -> bool {
-        self.0 & (Self::LEFT | Self::RIGHT) != 0
-    }
-
-    fn has_vertical(self) -> bool {
-        self.0 & (Self::TOP | Self::BOTTOM) != 0
-    }
-
-    fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-}
-
-struct InteractiveScrollResize {
-    column_node: NodeId,
-    window_node: NodeId,
-    edges: ResizeEdge,
-    last_mouse: CGPoint,
 }
 
 struct InteractiveScrollMove {
@@ -270,11 +250,12 @@ pub struct LayoutManager {
     #[serde(skip)]
     scratchpads_to_show: Vec<WindowId>,
     #[serde(skip)]
-    interactive_resize: Option<InteractiveScrollResize>,
-    #[serde(skip)]
     interactive_move: Option<InteractiveScrollMove>,
     #[serde(skip, default = "default_config")]
     config: Arc<Config>,
+    /// Incremented whenever serialized state may have changed.
+    #[serde(skip)]
+    generation: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -417,8 +398,8 @@ impl LayoutManager {
             window_rules: Vec::new(),
             scratchpads: Scratchpads::default(),
             scratchpads_to_show: Vec::new(),
-            interactive_resize: None,
             interactive_move: None,
+            generation: 0,
             config,
         }
     }
@@ -454,6 +435,10 @@ impl LayoutManager {
             (_, kind) => kind,
         };
         if !self.scroll_enabled {
+            // Converting scroll layouts is the only way a config change
+            // modifies serialized state.
+            // TODO: Remove this if scroll layouts are removed.
+            self.generation += 1;
             self.convert_active_scroll_layouts_to_tree();
         }
     }
@@ -589,15 +574,20 @@ impl LayoutManager {
 
     pub fn handle_event(&mut self, event: LayoutEvent) -> EventResponse {
         debug!(?event);
+        self.generation += 1;
         match event {
             LayoutEvent::SpaceExposed(space, size) => {
                 self.debug_tree(space);
                 let kind = self.default_layout_kind;
+                let orientation = if size.height > size.width {
+                    Orientation::Vertical
+                } else {
+                    Orientation::Horizontal
+                };
                 {
-                    let mapping = self
-                        .layout_mapping
-                        .entry(space)
-                        .or_insert_with(|| SpaceLayoutMapping::new(size, &mut self.tree, kind));
+                    let mapping = self.layout_mapping.entry(space).or_insert_with(|| {
+                        SpaceLayoutMapping::new(size, &mut self.tree, kind, orientation)
+                    });
                     mapping.activate_size(size, &mut self.tree);
                 }
                 self.ensure_layout_kind_allowed_for_space(space);
@@ -711,6 +701,7 @@ impl LayoutManager {
             LayoutEvent::WindowRemoved(wid) => {
                 self.scratchpads.remove_window(wid);
                 self.scratchpads_to_show.retain(|w| *w != wid);
+                self.cancel_interactive_state_for(wid);
                 self.tree.remove_window(wid);
                 self.floating_windows.remove(&wid);
                 self.floating_restore_frames.remove(&wid);
@@ -766,7 +757,7 @@ impl LayoutManager {
                     }
                 }
             }
-            LayoutEvent::WindowFocused(spaces, wid) => {
+            LayoutEvent::WindowFocused(spaces, wid, requested) => {
                 self.focused_window = Some(wid);
                 if self.floating_windows.contains(&wid) {
                     if !self.scratchpads.is_scratchpad(wid) {
@@ -778,6 +769,10 @@ impl LayoutManager {
                     }
                     for space in spaces {
                         let layout = self.layout(space);
+                        let selection = self.tree.selection(layout);
+                        if requested && self.tree.selected_window_under(selection) == Some(wid) {
+                            continue;
+                        }
                         if let Some(node) = self.tree.window_node(layout, wid) {
                             self.tree.select(node);
                         }
@@ -832,6 +827,14 @@ impl LayoutManager {
                     }
                 }
             }
+            LayoutEvent::GroupTabMoved { space_id, tab, onto } => {
+                if let Some(mapping) = self.layout_mapping.get_mut(&space_id)
+                    && self.tree.can_move_tab(mapping.active_layout(), tab, onto)
+                {
+                    let layout = mapping.prepare_modify(&mut self.tree);
+                    self.tree.move_tab(layout, tab, onto);
+                }
+            }
             LayoutEvent::MouseMovedOverWindow {
                 over: (new_space, new_wid),
                 current_main,
@@ -865,6 +868,7 @@ impl LayoutManager {
         visible_spaces: &[SpaceId],
         command: LayoutCommand,
     ) -> EventResponse {
+        self.generation += 1;
         if let Some(space) = space {
             let layout = self.layout(space);
             debug!("Tree:\n{}", self.tree.draw_tree(layout).trim());
@@ -931,7 +935,7 @@ impl LayoutManager {
 
         if let LayoutCommand::ToggleFocusFloating = &command {
             if is_floating {
-                let selection = self.tree.window_at(self.tree.selection(layout));
+                let selection = self.tree.selected_window_under(self.tree.selection(layout));
                 let mut raise_windows = self.tree.visible_windows_under(self.tree.root(layout));
                 // We need to focus some window to transition into floating
                 // mode. If there is no selection, pick a window.
@@ -1081,7 +1085,10 @@ impl LayoutManager {
                         self.tree.move_node_after(self.tree.selection(new_layout), selection);
                     }
                 }
-                EventResponse::default()
+                EventResponse {
+                    focus_window: self.tree.selected_window_under(selection),
+                    ..Default::default()
+                }
             }
             LayoutCommand::Split(orientation) => {
                 // Don't mark as written yet, since merely splitting doesn't
@@ -1114,6 +1121,11 @@ impl LayoutManager {
                 }
                 EventResponse::default()
             }
+            LayoutCommand::Balance => {
+                let root = self.tree.root(layout);
+                self.tree.balance(root);
+                EventResponse::default()
+            }
             LayoutCommand::ToggleFullscreen => {
                 // We don't consider this a structural change so don't save the
                 // layout.
@@ -1137,7 +1149,10 @@ impl LayoutManager {
             LayoutCommand::Resize { direction, percent } => {
                 let percent = percent.clamp(-100.0, 100.0);
                 let node = self.tree.selection(layout);
-                self.tree.resize(node, percent / 100.0, direction);
+                match direction {
+                    Some(direction) => self.tree.resize(node, percent / 100.0, direction),
+                    None => self.tree.resize_smart(node, percent / 100.0),
+                };
                 EventResponse::default()
             }
             LayoutCommand::CycleColumnWidth => {
@@ -1235,7 +1250,7 @@ impl LayoutManager {
     }
 
     /// Whether the window is in the layout of any space, tiled or floating.
-    pub fn has_window(&self, wid: WindowId) -> bool {
+    pub fn has_window_anywhere(&self, wid: WindowId) -> bool {
         self.tree.has_window(wid) || self.floating_windows.contains(&wid)
     }
 
@@ -1345,13 +1360,14 @@ impl LayoutManager {
         space: SpaceId,
         screen: CGRect,
         config: &Config,
+        now: Instant,
     ) -> Vec<(WindowId, CGRect)> {
         let layout = self.layout(space);
         //debug!("{}", self.tree.draw_tree(space));
         let frames = self.tree.calculate_layout(layout, screen, config);
         if self.scroll_enabled && self.tree.is_scroll_layout(layout) {
             if let Some(vp) = self.viewports.get(&layout) {
-                return vp.apply_viewport_to_frames(screen, frames, Instant::now());
+                return vp.apply_viewport_to_frames(screen, frames, now);
             }
         }
         frames
@@ -1436,7 +1452,7 @@ impl LayoutManager {
 
         let frames = self.tree.calculate_layout(layout, screen, config);
         let selection = self.tree.selection(layout);
-        let sel_wid = self.tree.window_at(selection);
+        let sel_wid = self.tree.selected_window_under(selection);
         let columns = self.tree.columns(layout);
         let col = self.tree.column_of(layout, selection);
         let center_mode = config.settings.experimental.scroll.center_focused_column;
@@ -1502,6 +1518,7 @@ impl LayoutManager {
         phase: ScrollPhase,
         screen: &CGRect,
     ) -> EventResponse {
+        self.generation += 1;
         if !self.scroll_enabled || phase == ScrollPhase::Momentum {
             return EventResponse::default();
         }
@@ -1594,30 +1611,29 @@ impl LayoutManager {
         }
     }
 
-    pub(crate) fn hit_test_scroll_edges(
+    /// Whether the app under `point` would start a resize once clicked.
+    ///
+    /// The resize itself is performed by the app; we get updates through
+    /// [`LayoutEvent::WindowResized`].
+    pub(crate) fn is_on_scroll_resize_edge(
         &self,
         space: SpaceId,
         point: CGPoint,
         screen: CGRect,
         config: &Config,
-    ) -> Option<(NodeId, NodeId, ResizeEdge)> {
+        now: Instant,
+    ) -> bool {
         if !self.scroll_enabled {
-            return None;
+            return false;
         }
-        let layout = self.try_layout(space)?;
+        let Some(layout) = self.try_layout(space) else {
+            return false;
+        };
         if !self.tree.is_scroll_layout(layout) {
-            return None;
+            return false;
         }
-        let frames = self.calculate_layout(space, screen, config);
-        for (wid, frame) in &frames {
-            let edges = detect_edges(point, *frame);
-            if !edges.is_empty() {
-                let window_node = self.tree.window_node(layout, *wid)?;
-                let column_node = self.tree.column_of(layout, window_node)?;
-                return Some((column_node, window_node, edges));
-            }
-        }
-        None
+        let frames = self.calculate_layout(space, screen, config, now);
+        frames.iter().any(|(_, frame)| is_in_resize_band(point, *frame))
     }
 
     pub fn hit_test_scroll_window(
@@ -1626,6 +1642,7 @@ impl LayoutManager {
         point: CGPoint,
         screen: CGRect,
         config: &Config,
+        now: Instant,
     ) -> Option<(WindowId, NodeId)> {
         if !self.scroll_enabled {
             return None;
@@ -1634,7 +1651,7 @@ impl LayoutManager {
         if !self.tree.is_scroll_layout(layout) {
             return None;
         }
-        let frames = self.calculate_layout(space, screen, config);
+        let frames = self.calculate_layout(space, screen, config, now);
         for (wid, frame) in &frames {
             if frame.contains(point) {
                 let node = self.tree.window_node(layout, *wid)?;
@@ -1644,72 +1661,13 @@ impl LayoutManager {
         None
     }
 
-    pub(crate) fn begin_interactive_resize(
-        &mut self,
-        column: NodeId,
-        window: NodeId,
-        edges: ResizeEdge,
-        mouse: CGPoint,
-    ) -> bool {
-        if self.interactive_resize.is_some() {
-            return false;
+    /// Call this when a user resize of a tiled window ends, so the viewport
+    /// is free to follow the selected column again.
+    pub fn end_user_resize(&mut self, space: SpaceId) {
+        if !self.scroll_enabled {
+            return;
         }
-        self.interactive_resize = Some(InteractiveScrollResize {
-            column_node: column,
-            window_node: window,
-            edges,
-            last_mouse: mouse,
-        });
-        true
-    }
-
-    pub fn update_interactive_resize(&mut self, mouse: CGPoint, screen: CGRect) -> bool {
-        let Some(state) = self.interactive_resize.as_mut() else {
-            return false;
-        };
-        let dx = mouse.x - state.last_mouse.x;
-        let dy = mouse.y - state.last_mouse.y;
-        state.last_mouse = mouse;
-
-        let mut changed = false;
-        if state.edges.has_horizontal() {
-            let ratio = dx / screen.size.width;
-            let direction = if state.edges.0 & ResizeEdge::LEFT != 0 {
-                Direction::Left
-            } else {
-                Direction::Right
-            };
-            let col = state.column_node;
-            if self.tree.resize(col, ratio, direction) {
-                changed = true;
-            }
-        }
-        if state.edges.has_vertical() {
-            let ratio = dy / screen.size.height;
-            let direction = if state.edges.0 & ResizeEdge::TOP != 0 {
-                Direction::Up
-            } else {
-                Direction::Down
-            };
-            let win = state.window_node;
-            if self.tree.resize(win, ratio, direction) {
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    pub fn end_interactive_resize(
-        &mut self,
-        space: SpaceId,
-        screen: CGRect,
-        config: &Config,
-        now: Instant,
-    ) {
-        if self.interactive_resize.take().is_some() {
-            self.clear_user_scrolling(space);
-            self.update_viewport_for_focus(space, screen, config, now);
-        }
+        self.clear_user_scrolling(space);
     }
 
     pub fn begin_interactive_move(
@@ -1719,7 +1677,7 @@ impl LayoutManager {
         node: NodeId,
         mouse: CGPoint,
     ) -> bool {
-        if self.interactive_resize.is_some() || self.interactive_move.is_some() {
+        if self.interactive_move.is_some() {
             return false;
         }
         let layout_id = self.layout(space);
@@ -1738,7 +1696,9 @@ impl LayoutManager {
         mouse: CGPoint,
         screen: CGRect,
         config: &Config,
+        now: Instant,
     ) -> bool {
+        self.drop_stale_interactive_state();
         let Some(state) = self.interactive_move.as_mut() else {
             return false;
         };
@@ -1763,10 +1723,10 @@ impl LayoutManager {
 
             let target_frame;
             if let Some(vp) = vp_opt {
-                if !vp.is_visible(*frame, Instant::now()) {
+                if !vp.is_visible(*frame, now) {
                     continue;
                 }
-                target_frame = vp.offset_rect(*frame, Instant::now());
+                target_frame = vp.offset_rect(*frame, now);
             } else {
                 target_frame = *frame;
             }
@@ -1775,6 +1735,7 @@ impl LayoutManager {
                 && let Some(target_node) = self.tree.window_node(layout, *wid)
             {
                 self.tree.swap_windows(source_node, target_node);
+                self.generation += 1;
                 if let Some(state) = self.interactive_move.as_mut() {
                     state.window_node = target_node;
                 }
@@ -1798,12 +1759,26 @@ impl LayoutManager {
     }
 
     pub fn cancel_interactive_state(&mut self) {
-        self.interactive_resize = None;
         self.interactive_move = None;
     }
 
+    /// Drops interactive state that refers to a node the tree no longer has.
+    fn drop_stale_interactive_state(&mut self) {
+        if let Some(state) = &self.interactive_move
+            && !self.tree.map().contains(state.window_node)
+        {
+            self.interactive_move = None;
+        }
+    }
+
+    fn cancel_interactive_state_for(&mut self, wid: WindowId) {
+        if self.interactive_move.as_ref().is_some_and(|state| state.window_id == wid) {
+            self.interactive_move = None;
+        }
+    }
+
     pub fn has_interactive_state(&self) -> bool {
-        self.interactive_resize.is_some() || self.interactive_move.is_some()
+        self.interactive_move.is_some()
     }
 }
 
@@ -1812,8 +1787,30 @@ impl LayoutManager {
         self.layout_mapping.get(&space)?.active_layout().into()
     }
 
+    /// Whether `space` has been exposed and has a layout.
+    pub fn has_layout(&self, space: SpaceId) -> bool {
+        self.try_layout(space).is_some()
+    }
+
+    /// Whether `wid` is currently tracked on `space` (either tiled or floating).
+    pub fn has_window(&self, space: SpaceId, wid: WindowId) -> bool {
+        self.floating_windows.contains(&wid)
+            || self
+                .try_layout(space)
+                .is_some_and(|layout| self.tree.window_node(layout, wid).is_some())
+    }
+
     fn layout(&self, space: SpaceId) -> LayoutId {
         self.try_layout(space).unwrap()
+    }
+
+    /// Return the windows tiled on `space`, or nothing if it has no layout.
+    #[cfg(test)]
+    pub(crate) fn tiled_windows(&self, space: SpaceId) -> Vec<WindowId> {
+        let Some(layout) = self.try_layout(space) else {
+            return Vec::new();
+        };
+        self.tree.visible_windows_under(self.tree.root(layout))
     }
 
     fn top_layer_windows(&self, space: SpaceId) -> Vec<WindowId> {
@@ -1827,13 +1824,6 @@ impl LayoutManager {
         self.tree.visible_windows_under(self.tree.root(layout))
     }
 
-    pub fn load(path: PathBuf, config: Arc<Config>) -> anyhow::Result<Self> {
-        let mut buf = String::new();
-        File::open(path)?.read_to_string(&mut buf)?;
-        let manager: Self = ron::from_str(&buf)?;
-        Ok(manager.with_restored_config(config))
-    }
-
     /// Attach the config to a deserialized layout.
     pub fn with_restored_config(mut self, config: Arc<Config>) -> Self {
         // Only the field, not `set_config`: the caller applies the config, and
@@ -1842,12 +1832,9 @@ impl LayoutManager {
         self
     }
 
-    pub fn save(&self, path: PathBuf) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        File::create(path)?.write_all(self.serialize_to_string().as_bytes())?;
-        Ok(())
+    /// A counter that changes whenever the serialized state may have changed.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn serialize_to_string(&self) -> String {
@@ -1888,9 +1875,12 @@ impl LayoutManager {
     }
 }
 
-// TODO: detect_edges does not account for screen boundaries.
-// A window flush against a screen edge should not offer resize on that edge.
-fn detect_edges(point: CGPoint, frame: CGRect) -> ResizeEdge {
+/// Whether `point` is in the band along `frame`'s border where a press starts
+/// the app's own resize rather than landing inside the window.
+///
+/// A window narrower than the band is all border, so it can't be dragged by
+/// its middle.
+fn is_in_resize_band(point: CGPoint, frame: CGRect) -> bool {
     let threshold = RESIZE_EDGE_THRESHOLD;
     let expanded = CGRect::new(
         CGPoint::new(frame.origin.x - threshold, frame.origin.y - threshold),
@@ -1900,40 +1890,13 @@ fn detect_edges(point: CGPoint, frame: CGRect) -> ResizeEdge {
         ),
     );
     if !expanded.contains(point) {
-        return ResizeEdge(0);
+        return false;
     }
-    let inner = CGRect::new(
-        CGPoint::new(frame.origin.x + threshold, frame.origin.y + threshold),
-        CGSize::new(
-            (frame.size.width - threshold * 2.0).max(0.0),
-            (frame.size.height - threshold * 2.0).max(0.0),
-        ),
-    );
-    if inner.contains(point) {
-        return ResizeEdge(0);
-    }
-    let mut edges = 0u8;
-    if point.x < frame.origin.x + threshold {
-        edges |= ResizeEdge::LEFT;
-    }
-    if point.x > frame.origin.x + frame.size.width - threshold {
-        edges |= ResizeEdge::RIGHT;
-    }
-    if point.y < frame.origin.y + threshold {
-        edges |= ResizeEdge::TOP;
-    }
-    if point.y > frame.origin.y + frame.size.height - threshold {
-        edges |= ResizeEdge::BOTTOM;
-    }
-    // If both opposing edges are set (window too small for edge detection),
-    // disable that axis to avoid conflicting resize directions.
-    if edges & ResizeEdge::LEFT != 0 && edges & ResizeEdge::RIGHT != 0 {
-        edges &= !(ResizeEdge::LEFT | ResizeEdge::RIGHT);
-    }
-    if edges & ResizeEdge::TOP != 0 && edges & ResizeEdge::BOTTOM != 0 {
-        edges &= !(ResizeEdge::TOP | ResizeEdge::BOTTOM);
-    }
-    ResizeEdge(edges)
+    let near_vertical_edge = point.x < frame.origin.x + threshold
+        || point.x > frame.origin.x + frame.size.width - threshold;
+    let near_horizontal_edge = point.y < frame.origin.y + threshold
+        || point.y > frame.origin.y + frame.size.height - threshold;
+    near_vertical_edge || near_horizontal_edge
 }
 
 #[cfg(test)]
@@ -1941,16 +1904,24 @@ impl LayoutManager {
     pub(crate) fn new_for_test() -> Self {
         Self::new(default_config())
     }
+
+    /// Where the space's viewport is scrolled to, for tests outside this
+    /// module that can't name a `LayoutId`.
+    pub(crate) fn viewport_offset_for_test(&self, space: SpaceId) -> Option<f64> {
+        Some(self.viewport(self.try_layout(space)?)?.target_offset())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use expect_test::expect;
     use objc2_core_foundation::CGPoint;
     use pretty_assertions::assert_eq;
     use test_log::test;
 
     use super::*;
     use crate::config::WindowRuleConditions;
+    use crate::testing::scene::Scene;
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> CGRect {
         CGRect::new(CGPoint::new(x as f64, y as f64), CGSize::new(w as f64, h as f64))
@@ -2309,7 +2280,8 @@ mod tests {
         let (mut mgr, space) = scratchpad_manager(None);
         let tiled = make_windows(1, 1);
         _ = mgr.handle_event(LayoutEvent::WindowsOnScreenUpdated(space, 1, tiled.clone()));
-        let before = mgr.calculate_layout(space, rect(0, 0, 120, 120), &Config::default());
+        let before =
+            mgr.calculate_layout(space, rect(0, 0, 120, 120), &Config::default(), Instant::now());
 
         let pad = WindowId::new(2, 2);
         let other = WindowId::new(2, 1);
@@ -2321,7 +2293,7 @@ mod tests {
         assert_eq!(mgr.scratchpad_window("k"), Some(pad));
         assert!(mgr.floating_windows_in_space(space).is_empty());
         assert_eq!(
-            mgr.calculate_layout(space, rect(0, 0, 120, 120), &Config::default()),
+            mgr.calculate_layout(space, rect(0, 0, 120, 120), &Config::default(), Instant::now()),
             before
         );
         assert_eq!(mgr.take_scratchpad_to_show(), None);
@@ -2583,8 +2555,8 @@ mod tests {
         let other = WindowId::new(3, 1);
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, 1, make_windows(1, 1)));
         _ = mgr.handle_event(WindowAdded(space, pad, pad_info()));
-        _ = mgr.handle_event(WindowFocused(vec![space], pad));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(1, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], pad, false));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(1, 1), false));
 
         // Only the scratchpad floats: nothing to switch to.
         let response = mgr.handle_command(Some(space), &[space], ToggleFocusFloating);
@@ -2606,7 +2578,7 @@ mod tests {
         let (mut mgr, space) = scratchpad_manager(None);
         let pad = WindowId::new(2, 1);
         _ = mgr.handle_event(WindowAdded(space, pad, pad_info()));
-        _ = mgr.handle_event(WindowFocused(vec![space], pad));
+        _ = mgr.handle_event(WindowFocused(vec![space], pad, false));
         _ = mgr.handle_command(Some(space), &[space], ToggleWindowFloating);
         assert_eq!(mgr.floating_windows_in_space(space), [pad].into_iter().collect());
         assert_eq!(mgr.layout_sorted(space, rect(0, 0, 120, 120)), vec![]);
@@ -2651,9 +2623,14 @@ mod tests {
                 space,
                 screen,
                 &Config::default(), // TODO stop being lazy
+                Instant::now(),
             );
             layout.sort_by_key(|(wid, _)| *wid);
             layout
+        }
+
+        fn scene(&self, space: SpaceId, screen: CGRect) -> Scene {
+            Scene::of(screen, self.layout_sorted(space, screen))
         }
     }
 
@@ -2665,70 +2642,111 @@ mod tests {
         let space = SpaceId::new(1);
         let pid = 1;
         let windows = make_windows(pid, 3);
-
         // Set up the starting layout.
         let screen1 = rect(0, 0, 120, 120);
         _ = mgr.handle_event(SpaceExposed(space, screen1.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
         _ = mgr.handle_command(Some(space), &[space], MoveNode(Direction::Up));
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 120, 60)),
-                (WindowId::new(pid, 2), rect(0, 60, 60, 60)),
-                (WindowId::new(pid, 3), rect(60, 60, 60, 60)),
-            ],
-            mgr.layout_sorted(space, screen1),
-        );
+        let one_on_top = mgr.scene(space, screen1).draw();
+        expect![[r#"
+            ┌───────────────────────┐
+            │ a1                    │
+            │                       │
+            │                       │
+            │                       │
+            │                       │
+            ├───────────┬───────────┤
+            │ a2        │ a3        │
+            │           │           │
+            │           │           │
+            │           │           │
+            │           │           │
+            └───────────┴───────────┘
+        "#]]
+        .assert_eq(&one_on_top);
 
         // Introduce new screen size.
         let screen2 = rect(0, 0, 1200, 1200);
         _ = mgr.handle_event(SpaceExposed(space, screen2.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
         assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 1200, 600)),
-                (WindowId::new(pid, 2), rect(0, 600, 600, 600)),
-                (WindowId::new(pid, 3), rect(600, 600, 600, 600)),
-            ],
-            mgr.layout_sorted(space, screen2),
+            one_on_top,
+            mgr.scene(space, screen2).draw(),
             "layout was not correctly scaled to new screen size"
         );
 
         // Change the layout for the second screen size.
         _ = mgr.handle_command(Some(space), &[space], MoveNode(Direction::Down));
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 400, 1200)),
-                (WindowId::new(pid, 2), rect(400, 0, 400, 1200)),
-                (WindowId::new(pid, 3), rect(800, 0, 400, 1200)),
-            ],
-            mgr.layout_sorted(space, screen2),
-        );
+        let three_columns = mgr.scene(space, screen2).draw();
+        expect![[r#"
+            ┌───────┬───────┬───────┐
+            │ a1    │ a2    │ a3    │
+            │       │       │       │
+            │       │       │       │
+            │       │       │       │
+            │       │       │       │
+            │       │       │       │
+            │       │       │       │
+            │       │       │       │
+            │       │       │       │
+            │       │       │       │
+            │       │       │       │
+            └───────┴───────┴───────┘
+        "#]]
+        .assert_eq(&three_columns);
 
         // Switch back to the first size; the layout should be the same as before.
         _ = mgr.handle_event(SpaceExposed(space, screen1.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 120, 60)),
-                (WindowId::new(pid, 2), rect(0, 60, 60, 60)),
-                (WindowId::new(pid, 3), rect(60, 60, 60, 60)),
-            ],
-            mgr.layout_sorted(space, screen1),
-        );
+        assert_eq!(one_on_top, mgr.scene(space, screen1).draw());
 
         // Switch back to the second size.
         _ = mgr.handle_event(SpaceExposed(space, screen2.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 400, 1200)),
-                (WindowId::new(pid, 2), rect(400, 0, 400, 1200)),
-                (WindowId::new(pid, 3), rect(800, 0, 400, 1200)),
-            ],
-            mgr.layout_sorted(space, screen2),
-        );
+        assert_eq!(three_columns, mgr.scene(space, screen2).draw());
+    }
+
+    #[test]
+    fn it_keeps_a_tab_reorder_to_its_screen_size() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let windows = make_windows(pid, 3);
+        let wid = |idx| WindowId::new(pid, idx);
+        let tabs = |mgr: &LayoutManager, screen| {
+            let (_, groups) =
+                mgr.calculate_layout_and_groups(space, screen, &Config::default(), Instant::now());
+            groups[0].windows.clone()
+        };
+
+        let screen1 = rect(0, 0, 120, 120);
+        _ = mgr.handle_event(SpaceExposed(space, screen1.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
+        _ = mgr.handle_event(WindowFocused(vec![space], wid(1), false));
+        _ = mgr.handle_command(Some(space), &[space], Group(Orientation::Horizontal));
+        assert_eq!(tabs(&mgr, screen1), [wid(1), wid(2), wid(3)]);
+
+        // The second screen size starts out sharing the layout.
+        let screen2 = rect(0, 0, 1200, 1200);
+        _ = mgr.handle_event(SpaceExposed(space, screen2.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
+        _ = mgr.handle_event(GroupTabMoved {
+            space_id: space,
+            tab: wid(1),
+            onto: wid(3),
+        });
+        assert_eq!(tabs(&mgr, screen2), [wid(2), wid(3), wid(1)]);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen1.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
+        assert_eq!(tabs(&mgr, screen1), [wid(1), wid(2), wid(3)]);
+
+        _ = mgr.handle_event(SpaceExposed(space, screen2.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
+        assert_eq!(tabs(&mgr, screen2), [wid(2), wid(3), wid(1)]);
     }
 
     #[test]
@@ -2744,7 +2762,7 @@ mod tests {
         let screen1 = rect(0, 0, 120, 120);
         _ = mgr.handle_event(SpaceExposed(space, screen1.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
         assert_eq!(
             vec![
                 (WindowId::new(pid, 1), rect(0, 0, 40, 120)),
@@ -2758,7 +2776,7 @@ mod tests {
         let screen2 = rect(0, 0, 1200, 1200);
         _ = mgr.handle_event(SpaceExposed(space, screen2.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
         assert_eq!(
             vec![
                 (WindowId::new(pid, 1), rect(0, 0, 400, 1200)),
@@ -2863,13 +2881,15 @@ mod tests {
         _ = mgr.handle_event(SpaceExposed(space, screen1.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 3)));
 
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2)));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2), false));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
 
         // Make the first window float.
         _ = mgr.handle_command(Some(space), &[space], ToggleWindowFloating);
-        let sizes: HashMap<_, _> =
-            mgr.calculate_layout(space, screen1, config).into_iter().collect();
+        let sizes: HashMap<_, _> = mgr
+            .calculate_layout(space, screen1, config, Instant::now())
+            .into_iter()
+            .collect();
         assert_eq!(sizes[&WindowId::new(pid, 2)], rect(0, 0, 60, 120));
         assert_eq!(sizes[&WindowId::new(pid, 3)], rect(60, 0, 60, 120));
 
@@ -2881,13 +2901,15 @@ mod tests {
         );
         assert_eq!(Some(WindowId::new(pid, 2)), response.focus_window);
         if let Some(focus) = response.focus_window {
-            _ = mgr.handle_event(WindowFocused(vec![space], focus));
+            _ = mgr.handle_event(WindowFocused(vec![space], focus, false));
         }
 
         // Make the second window float.
         _ = mgr.handle_command(Some(space), &[space], ToggleWindowFloating);
-        let sizes: HashMap<_, _> =
-            mgr.calculate_layout(space, screen1, config).into_iter().collect();
+        let sizes: HashMap<_, _> = mgr
+            .calculate_layout(space, screen1, config, Instant::now())
+            .into_iter()
+            .collect();
         assert_eq!(sizes[&WindowId::new(pid, 3)], rect(0, 0, 120, 120));
 
         // Toggle back to tiled.
@@ -2895,7 +2917,7 @@ mod tests {
         assert_eq!(vec![WindowId::new(pid, 3)], response.raise_windows);
         assert_eq!(Some(WindowId::new(pid, 3)), response.focus_window);
         if let Some(focus) = response.focus_window {
-            _ = mgr.handle_event(WindowFocused(vec![space], focus));
+            _ = mgr.handle_event(WindowFocused(vec![space], focus, false));
         }
 
         // Toggle back to floating.
@@ -2903,7 +2925,7 @@ mod tests {
         assert_eq!(vec![WindowId::new(pid, 1)], response.raise_windows);
         assert_eq!(Some(WindowId::new(pid, 2)), response.focus_window);
         if let Some(focus) = response.focus_window {
-            _ = mgr.handle_event(WindowFocused(vec![space], focus));
+            _ = mgr.handle_event(WindowFocused(vec![space], focus, false));
         }
     }
 
@@ -2916,7 +2938,7 @@ mod tests {
         let pid = 1;
         let config = &Config::default();
 
-        _ = mgr.handle_event(WindowFocused(vec![], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![], WindowId::new(pid, 1), false));
 
         // Make the first window float.
         _ = mgr.handle_command(None, &[], ToggleWindowFloating);
@@ -2926,8 +2948,10 @@ mod tests {
         _ = mgr.handle_event(SpaceExposed(space, screen1.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 3)));
 
-        let sizes: HashMap<_, _> =
-            mgr.calculate_layout(space, screen1, config).into_iter().collect();
+        let sizes: HashMap<_, _> = mgr
+            .calculate_layout(space, screen1, config, Instant::now())
+            .into_iter()
+            .collect();
         assert_eq!(sizes[&WindowId::new(pid, 2)], rect(0, 0, 60, 120));
         assert_eq!(sizes[&WindowId::new(pid, 3)], rect(60, 0, 60, 120));
 
@@ -2945,7 +2969,7 @@ mod tests {
         // did that in the test but not in production. This led to an uncaught
         // bug!
         if let Some(focus) = response.focus_window {
-            _ = mgr.handle_event(WindowFocused(vec![space], focus));
+            _ = mgr.handle_event(WindowFocused(vec![space], focus, false));
         }
 
         // Toggle back to floating.
@@ -2953,7 +2977,7 @@ mod tests {
         assert!(response.raise_windows.is_empty());
         assert_eq!(Some(WindowId::new(pid, 1)), response.focus_window);
         if let Some(focus) = response.focus_window {
-            _ = mgr.handle_event(WindowFocused(vec![space], focus));
+            _ = mgr.handle_event(WindowFocused(vec![space], focus, false));
         }
     }
 
@@ -2968,7 +2992,7 @@ mod tests {
         let screen1 = rect(0, 0, 120, 120);
         _ = mgr.handle_event(SpaceExposed(space, screen1.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 3)));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
 
         // With a tiled window focused, re-exposing the space (e.g. via mission
         // control) raises the tiled windows on top.
@@ -2997,98 +3021,58 @@ mod tests {
         let screen1 = rect(0, 0, 300, 30);
         _ = mgr.handle_event(SpaceExposed(space, screen1.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows.clone()));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 5)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 5), false));
         _ = mgr.handle_command(Some(space), &[space], ToggleWindowFloating);
         _ = mgr.handle_command(Some(space), &[space], ToggleFocusFloating);
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2), false));
         _ = mgr.handle_command(Some(space), &[space], Split(Orientation::Vertical));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 3)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 3), false));
         _ = mgr.handle_command(Some(space), &[space], MoveNode(Direction::Left));
 
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 100, 30)),
-                (WindowId::new(pid, 2), rect(100, 0, 100, 15)),
-                (WindowId::new(pid, 3), rect(100, 15, 100, 15)),
-                (WindowId::new(pid, 4), rect(200, 0, 100, 30)),
-            ],
-            mgr.layout_sorted(space, screen1),
-        );
+        expect![[r#"
+            ┌───────┬───────┬───────┐
+            │ a1    │ a2    │ a4    │
+            │       ├───────┤       │
+            │       │ a3    │       │
+            └───────┴───────┴───────┘
+        "#]]
+        .assert_eq(&mgr.scene(space, screen1).draw());
 
         // Add a new window when the left window is selected.
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
         _ = mgr.handle_event(WindowAdded(space, WindowId::new(pid, 6), win_info()));
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 75, 30)),
-                (WindowId::new(pid, 2), rect(150, 0, 75, 15)),
-                (WindowId::new(pid, 3), rect(150, 15, 75, 15)),
-                (WindowId::new(pid, 4), rect(225, 0, 75, 30)),
-                (WindowId::new(pid, 6), rect(75, 0, 75, 30)),
-            ],
-            mgr.layout_sorted(space, screen1),
-        );
+        let scene = mgr.scene(space, screen1);
+        scene.assert("a6").right_of("a1").left_of("a2").left_of("a3").same_size_as("a1");
         _ = mgr.handle_event(WindowRemoved(WindowId::new(pid, 6)));
 
         // Add a new window when the top middle is selected.
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2), false));
         _ = mgr.handle_event(WindowAdded(space, WindowId::new(pid, 6), win_info()));
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 100, 30)),
-                (WindowId::new(pid, 2), rect(100, 0, 100, 10)),
-                (WindowId::new(pid, 3), rect(100, 20, 100, 10)),
-                (WindowId::new(pid, 4), rect(200, 0, 100, 30)),
-                (WindowId::new(pid, 6), rect(100, 10, 100, 10)),
-            ],
-            mgr.layout_sorted(space, screen1),
-        );
+        let scene = mgr.scene(space, screen1);
+        scene.assert("a6").below("a2").above("a3").same_size_as("a2");
         _ = mgr.handle_event(WindowRemoved(WindowId::new(pid, 6)));
 
         // Same thing, but unfloat an existing window instead of making a new one.
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2)));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 5)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2), false));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 5), false));
         _ = mgr.handle_command(Some(space), &[space], ToggleWindowFloating);
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 100, 30)),
-                (WindowId::new(pid, 2), rect(100, 0, 100, 10)),
-                (WindowId::new(pid, 3), rect(100, 20, 100, 10)),
-                (WindowId::new(pid, 4), rect(200, 0, 100, 30)),
-                (WindowId::new(pid, 5), rect(100, 10, 100, 10)),
-            ],
-            mgr.layout_sorted(space, screen1),
-        );
+        let scene = mgr.scene(space, screen1);
+        scene.assert("a5").below("a2").above("a3").same_size_as("a2");
         _ = mgr.handle_command(Some(space), &[space], ToggleWindowFloating);
 
         // Add a new window when the bottom middle is selected.
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 3)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 3), false));
         _ = mgr.handle_event(WindowAdded(space, WindowId::new(pid, 6), win_info()));
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 100, 30)),
-                (WindowId::new(pid, 2), rect(100, 0, 100, 10)),
-                (WindowId::new(pid, 3), rect(100, 10, 100, 10)),
-                (WindowId::new(pid, 4), rect(200, 0, 100, 30)),
-                (WindowId::new(pid, 6), rect(100, 20, 100, 10)),
-            ],
-            mgr.layout_sorted(space, screen1),
-        );
+        let scene = mgr.scene(space, screen1);
+        scene.assert("a6").below("a3").same_size_as("a3");
+        scene.assert("a3").below("a2");
         _ = mgr.handle_event(WindowRemoved(WindowId::new(pid, 6)));
 
         // Add a new window when the right window is selected.
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 4)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 4), false));
         _ = mgr.handle_event(WindowAdded(space, WindowId::new(pid, 6), win_info()));
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 75, 30)),
-                (WindowId::new(pid, 2), rect(75, 0, 75, 15)),
-                (WindowId::new(pid, 3), rect(75, 15, 75, 15)),
-                (WindowId::new(pid, 4), rect(150, 0, 75, 30)),
-                (WindowId::new(pid, 6), rect(225, 0, 75, 30)),
-            ],
-            mgr.layout_sorted(space, screen1),
-        );
+        let scene = mgr.scene(space, screen1);
+        scene.assert("a6").right_of("a4").same_size_as("a4");
         _ = mgr.handle_event(WindowRemoved(WindowId::new(pid, 6)));
     }
 
@@ -3263,8 +3247,8 @@ mod tests {
                 (WindowId::new(pid, 4), win_info()),
             ],
         ));
-        _ = mgr.handle_event(WindowFocused(vec![space1, space2], WindowId::new(pid, 3)));
-        _ = mgr.handle_event(WindowFocused(vec![space1, space2], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space1, space2], WindowId::new(pid, 3), false));
+        _ = mgr.handle_event(WindowFocused(vec![space1, space2], WindowId::new(pid, 1), false));
 
         // Test moving focus between screens.
         assert_eq!(
@@ -3272,19 +3256,19 @@ mod tests {
                 .focus_window,
             Some(WindowId::new(pid, 2))
         );
-        _ = mgr.handle_event(WindowFocused(vec![space1, space2], WindowId::new(pid, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space1, space2], WindowId::new(pid, 2), false));
         assert_eq!(
             mgr.handle_command(Some(space1), &[space1, space2], MoveFocus(Direction::Right))
                 .focus_window,
             Some(WindowId::new(pid, 3))
         );
-        _ = mgr.handle_event(WindowFocused(vec![space1, space2], WindowId::new(pid, 3)));
+        _ = mgr.handle_event(WindowFocused(vec![space1, space2], WindowId::new(pid, 3), false));
         assert_eq!(
             mgr.handle_command(Some(space2), &[space1, space2], MoveFocus(Direction::Left))
                 .focus_window,
             Some(WindowId::new(pid, 2))
         );
-        _ = mgr.handle_event(WindowFocused(vec![space1, space2], WindowId::new(pid, 3)));
+        _ = mgr.handle_event(WindowFocused(vec![space1, space2], WindowId::new(pid, 3), false));
 
         // Test moving a node between screens.
         _ = mgr.handle_command(Some(space1), &[space1, space2], MoveNode(Direction::Right));
@@ -3336,7 +3320,7 @@ mod tests {
         _ = mgr.handle_event(WindowsOnScreenUpdated(space2, pid, vec![]));
 
         let moved = WindowId::new(pid, 2);
-        _ = mgr.handle_event(WindowFocused(vec![space1, space2], moved));
+        _ = mgr.handle_event(WindowFocused(vec![space1, space2], moved, false));
 
         // Move the selected window off the right edge of space1, into space2.
         _ = mgr.handle_command(Some(space1), &[space1, space2], MoveNode(Direction::Right));
@@ -3361,7 +3345,7 @@ mod tests {
         // Focusing it must select it in space2 (WindowFocused uses window_node),
         // and moving it left must carry it back to space1. With a stale mapping
         // the focus would miss and the window would never return to space1.
-        _ = mgr.handle_event(WindowFocused(vec![space1, space2], moved));
+        _ = mgr.handle_event(WindowFocused(vec![space1, space2], moved, false));
         _ = mgr.handle_command(Some(space2), &[space1, space2], MoveNode(Direction::Left));
         assert!(windows_in(&mgr, space1, screen1).contains(&moved));
         assert!(!windows_in(&mgr, space2, screen2).contains(&moved));
@@ -3385,7 +3369,7 @@ mod tests {
 
         // Float the first window on space1.
         let floated = WindowId::new(pid, 1);
-        _ = mgr.handle_event(WindowFocused(vec![space1], floated));
+        _ = mgr.handle_event(WindowFocused(vec![space1], floated, false));
         _ = mgr.handle_command(Some(space1), &[space1], ToggleWindowFloating);
         assert_eq!(BTreeSet::from([floated]), mgr.floating_windows_in_space(space1));
 
@@ -3449,6 +3433,77 @@ mod tests {
     }
 
     #[test]
+    fn resize_band_covers_the_border_and_not_the_interior() {
+        // The band is RESIZE_EDGE_THRESHOLD (8) wide on each side of the
+        // border, so it reaches 92..108 around a left edge at x = 100.
+        let frame = rect(100, 100, 200, 100);
+        let cases = [
+            ((200.0, 150.0), false, "the middle"),
+            ((103.0, 150.0), true, "inside the left edge"),
+            ((95.0, 150.0), true, "outside the left edge"),
+            ((85.0, 150.0), false, "too far outside the left edge"),
+            ((295.0, 150.0), true, "inside the right edge"),
+            ((285.0, 150.0), false, "inside, past the right band"),
+            ((200.0, 103.0), true, "inside the top edge"),
+            ((200.0, 195.0), true, "inside the bottom edge"),
+            ((103.0, 103.0), true, "the top left corner"),
+        ];
+        for ((x, y), expected, desc) in cases {
+            assert_eq!(
+                expected,
+                is_in_resize_band(CGPoint::new(x, y), frame),
+                "({x}, {y}) is {desc}"
+            );
+        }
+
+        // A window narrower than the band has no interior to drag by.
+        let sliver = rect(100, 100, 10, 100);
+        assert!(is_in_resize_band(CGPoint::new(105.0, 150.0), sliver));
+    }
+
+    /// A resize comes back from the app as a new frame, so a scroll layout has
+    /// to widen the column from the reported frame rather than the mouse.
+    #[test]
+    fn window_resized_widens_the_column_in_a_scroll_layout() {
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let config = config_with_scroll(true, LayoutKind::Scroll);
+        mgr.set_config(&config);
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let screen = rect(0, 0, 1000, 1000);
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 2)));
+
+        let frames = |mgr: &LayoutManager| -> HashMap<WindowId, CGRect> {
+            mgr.calculate_layout(space, screen, &config, Instant::now())
+                .into_iter()
+                .collect()
+        };
+        let resized = WindowId::new(pid, 1);
+        let old_frame = frames(&mgr)[&resized];
+        let new_frame = CGRect::new(
+            old_frame.origin,
+            CGSize::new(old_frame.size.width + 100.0, old_frame.size.height),
+        );
+
+        _ = mgr.handle_event(WindowResized {
+            wid: resized,
+            old_frame,
+            new_frame,
+            screens: vec![(space, screen)],
+        });
+
+        let width = frames(&mgr)[&resized].size.width;
+        assert!(
+            (width - new_frame.size.width).abs() <= 1.0,
+            "column should follow the resized frame, but was {width} \
+             instead of {}",
+            new_frame.size.width
+        );
+    }
+
+    #[test]
     fn window_dragged_into_scroll_space_joins_a_column() {
         use LayoutEvent::*;
         let mut mgr = LayoutManager::new_for_test();
@@ -3505,32 +3560,195 @@ mod tests {
                 (WindowId::new(pid, 3), win_info()),
             ],
         ));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
 
         // Test FocusNext
         assert_eq!(
             mgr.handle_command(Some(space), &[space], FocusNext).focus_window,
             Some(WindowId::new(pid, 2))
         );
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2), false));
 
         assert_eq!(
             mgr.handle_command(Some(space), &[space], FocusNext).focus_window,
             Some(WindowId::new(pid, 3))
         );
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 3)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 3), false));
 
         assert_eq!(
             mgr.handle_command(Some(space), &[space], FocusNext).focus_window,
             Some(WindowId::new(pid, 1))
         ); // wraparound
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
 
         // Test FocusPrev
         assert_eq!(
             mgr.handle_command(Some(space), &[space], FocusPrev).focus_window,
             Some(WindowId::new(pid, 3))
         ); // wraparound
+    }
+
+    #[test]
+    fn resize_without_a_direction_grows_and_shrinks_either_window() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let windows = make_windows(pid, 2);
+
+        let screen = rect(0, 0, 100, 100);
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
+
+        let grow = Resize { direction: None, percent: 10.0 };
+        let shrink = Resize {
+            direction: None,
+            percent: -10.0,
+        };
+
+        _ = mgr.handle_command(Some(space), &[space], grow.clone());
+        mgr.scene(space, screen).assert("a1").wider_than("a2", 20.0);
+
+        _ = mgr.handle_command(Some(space), &[space], shrink.clone());
+        mgr.scene(space, screen).assert("a1").same_size_as("a2");
+
+        // The last window has no neighbour on its far side. Growing it has to
+        // take from the window before it rather than doing nothing.
+        _ = mgr.handle_command(Some(space), &[space], MoveFocus(Direction::Right));
+        _ = mgr.handle_command(Some(space), &[space], grow);
+        mgr.scene(space, screen).assert("a2").wider_than("a1", 20.0);
+
+        _ = mgr.handle_command(Some(space), &[space], shrink);
+        mgr.scene(space, screen).assert("a1").same_size_as("a2");
+    }
+
+    #[test]
+    fn resize_without_a_direction_takes_from_the_next_window() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let windows = make_windows(pid, 3);
+
+        let screen = rect(0, 0, 900, 100);
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2), false));
+
+        // The middle window has a neighbour on both sides. It takes from the
+        // one after it, leaving the window before it where it is.
+        _ = mgr.handle_command(Some(space), &[space], Resize { direction: None, percent: 10.0 });
+        assert_eq!(
+            vec![
+                (WindowId::new(pid, 1), rect(0, 0, 300, 100)),
+                (WindowId::new(pid, 2), rect(300, 0, 390, 100)),
+                (WindowId::new(pid, 3), rect(690, 0, 210, 100)),
+            ],
+            mgr.layout_sorted(space, screen),
+        );
+    }
+
+    #[test]
+    fn resize_without_a_direction_follows_the_container_axis() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let windows = make_windows(pid, 1);
+
+        let screen = rect(0, 0, 100, 100);
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
+
+        // Stack the windows vertically, so growing means taller, not wider.
+        _ = mgr.handle_command(Some(space), &[space], Split(Orientation::Vertical));
+        _ = mgr.handle_event(WindowAdded(space, WindowId::new(pid, 2), win_info()));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
+
+        _ = mgr.handle_command(Some(space), &[space], Resize { direction: None, percent: 10.0 });
+        assert_eq!(
+            vec![
+                (WindowId::new(pid, 1), rect(0, 0, 100, 60)),
+                (WindowId::new(pid, 2), rect(0, 60, 100, 40)),
+            ],
+            mgr.layout_sorted(space, screen),
+        );
+    }
+
+    #[test]
+    fn move_node_on_a_container_focuses_its_selected_window() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let windows = make_windows(pid, 3);
+
+        let screen = rect(0, 0, 300, 100);
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2), false));
+
+        //   +-----+-----+-----+
+        //   |     |  2  |     |
+        //   |  1  +-----+  3  |
+        //   |     |  4  |     |
+        //   +-----+-----+-----+
+        _ = mgr.handle_command(Some(space), &[space], Split(Orientation::Vertical));
+        _ = mgr.handle_event(WindowAdded(space, WindowId::new(pid, 4), win_info()));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2), false));
+        _ = mgr.handle_command(Some(space), &[space], Ascend);
+
+        //   +-----+-----+-----+
+        //   |  2  |     |     |
+        //   +-----+  1  |  3  |
+        //   |  4  |     |     |
+        //   +-----+-----+-----+
+        let response = mgr.handle_command(Some(space), &[space], MoveNode(Direction::Left));
+        assert_eq!(response.focus_window, Some(WindowId::new(pid, 2)));
+        assert_eq!(
+            vec![
+                (WindowId::new(pid, 1), rect(100, 0, 100, 100)),
+                (WindowId::new(pid, 2), rect(0, 0, 100, 50)),
+                (WindowId::new(pid, 3), rect(200, 0, 100, 100)),
+                (WindowId::new(pid, 4), rect(0, 50, 100, 50)),
+            ],
+            mgr.layout_sorted(space, screen),
+        );
+
+        // The requested focus of the window the container leads to keeps the
+        // container selected, so the next move takes the whole container.
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2), true));
+        let response = mgr.handle_command(Some(space), &[space], MoveNode(Direction::Right));
+        assert_eq!(response.focus_window, Some(WindowId::new(pid, 2)));
+        assert_eq!(
+            vec![
+                (WindowId::new(pid, 1), rect(0, 0, 100, 100)),
+                (WindowId::new(pid, 2), rect(100, 0, 100, 50)),
+                (WindowId::new(pid, 3), rect(200, 0, 100, 100)),
+                (WindowId::new(pid, 4), rect(100, 50, 100, 50)),
+            ],
+            mgr.layout_sorted(space, screen),
+        );
+
+        // Any other focus of that window selects the window itself.
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 2), false));
+        let response = mgr.handle_command(Some(space), &[space], MoveNode(Direction::Down));
+        assert_eq!(response.focus_window, Some(WindowId::new(pid, 2)));
+        assert_eq!(
+            vec![
+                (WindowId::new(pid, 1), rect(0, 0, 100, 100)),
+                (WindowId::new(pid, 2), rect(100, 50, 100, 50)),
+                (WindowId::new(pid, 3), rect(200, 0, 100, 100)),
+                (WindowId::new(pid, 4), rect(100, 0, 100, 50)),
+            ],
+            mgr.layout_sorted(space, screen),
+        );
     }
 
     #[test]
@@ -3545,7 +3763,7 @@ mod tests {
         let screen = rect(0, 0, 100, 100);
         _ = mgr.handle_event(SpaceExposed(space, screen.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
 
         assert_eq!(
             vec![
@@ -3559,7 +3777,7 @@ mod tests {
             Some(space),
             &[space],
             Resize {
-                direction: Direction::Right,
+                direction: Some(Direction::Right),
                 percent: 10.0,
             },
         );
@@ -3576,7 +3794,7 @@ mod tests {
             Some(space),
             &[space],
             Resize {
-                direction: Direction::Left,
+                direction: Some(Direction::Left),
                 percent: 10.0,
             },
         );
@@ -3587,6 +3805,36 @@ mod tests {
             ],
             mgr.layout_sorted(space, screen),
         );
+    }
+
+    #[test]
+    fn it_arranges_windows_vertically_on_a_portrait_screen() {
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let windows = make_windows(pid, 2);
+
+        let screen = rect(0, 0, 100, 300);
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows));
+
+        mgr.scene(space, screen).assert("a1").above("a2").same_size_as("a2");
+    }
+
+    #[test]
+    fn it_arranges_windows_horizontally_on_a_landscape_screen() {
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let windows = make_windows(pid, 2);
+
+        let screen = rect(0, 0, 300, 100);
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows));
+
+        mgr.scene(space, screen).assert("a1").left_of("a2").same_size_as("a2");
     }
 
     #[test]
@@ -3601,35 +3849,17 @@ mod tests {
         let screen = rect(0, 0, 100, 100);
         _ = mgr.handle_event(SpaceExposed(space, screen.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
 
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 50, 100)),
-                (WindowId::new(pid, 2), rect(50, 0, 50, 100)),
-            ],
-            mgr.layout_sorted(space, screen),
-        );
+        mgr.scene(space, screen).assert("a1").left_of("a2").same_size_as("a2");
 
         // Side by side becomes stacked top to bottom.
         _ = mgr.handle_command(Some(space), &[space], ToggleOrientation);
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 100, 50)),
-                (WindowId::new(pid, 2), rect(0, 50, 100, 50)),
-            ],
-            mgr.layout_sorted(space, screen),
-        );
+        mgr.scene(space, screen).assert("a1").above("a2").same_size_as("a2");
 
         // Toggling again returns to the original layout.
         _ = mgr.handle_command(Some(space), &[space], ToggleOrientation);
-        assert_eq!(
-            vec![
-                (WindowId::new(pid, 1), rect(0, 0, 50, 100)),
-                (WindowId::new(pid, 2), rect(50, 0, 50, 100)),
-            ],
-            mgr.layout_sorted(space, screen),
-        );
+        mgr.scene(space, screen).assert("a1").left_of("a2").same_size_as("a2");
     }
 
     #[test]
@@ -3644,7 +3874,7 @@ mod tests {
         let screen = rect(0, 0, 100, 100);
         _ = mgr.handle_event(SpaceExposed(space, screen.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
 
         _ = mgr.handle_command(Some(space), &[space], Group(Orientation::Horizontal));
         _ = mgr.handle_command(Some(space), &[space], ToggleOrientation);
@@ -3652,6 +3882,34 @@ mod tests {
         let layout = mgr.layout(space);
         let parent = mgr.tree.selection(layout).parent(mgr.tree.map()).unwrap();
         assert_eq!(ContainerKind::Stacked, mgr.tree.container_kind(parent));
+    }
+
+    #[test]
+    fn it_evens_out_window_sizes_with_balance() {
+        use LayoutCommand::*;
+        use LayoutEvent::*;
+        let mut mgr = LayoutManager::new_for_test();
+        let space = SpaceId::new(1);
+        let pid = 1;
+        let windows = make_windows(pid, 2);
+
+        let screen = rect(0, 0, 100, 100);
+        _ = mgr.handle_event(SpaceExposed(space, screen.size));
+        _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, windows));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
+
+        _ = mgr.handle_command(
+            Some(space),
+            &[space],
+            Resize {
+                direction: Some(Direction::Right),
+                percent: 20.0,
+            },
+        );
+        mgr.scene(space, screen).assert("a1").wider_than("a2", 40.0);
+
+        _ = mgr.handle_command(Some(space), &[space], Balance);
+        mgr.scene(space, screen).assert("a1").left_of("a2").same_size_as("a2");
     }
 
     #[test]
@@ -3743,7 +4001,7 @@ mod tests {
         let pid = 1;
         _ = mgr.handle_event(SpaceExposed(space, screen.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 3)));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
         assert_eq!(mgr.active_layout_kind(space), LayoutKind::Scroll);
 
         let config_off = config_with_scroll(false, LayoutKind::Tree);
@@ -3770,7 +4028,7 @@ mod tests {
         let pid = 1;
         _ = mgr.handle_event(SpaceExposed(space, screen.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 3)));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
         assert_eq!(mgr.active_layout_kind(space), LayoutKind::Scroll);
         (mgr, space, screen)
     }
@@ -3820,11 +4078,11 @@ mod tests {
             let screen_left = screen.origin.x;
             let screen_right = screen_left + screen.size.width;
             for idx in [1, 3, 1] {
-                _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, idx)));
+                _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, idx), false));
                 mgr.update_viewport_for_focus(space, screen, &config, Instant::now());
                 _ = mgr.handle_scroll_wheel(space, 0.0, 0.0, false, ScrollPhase::None, &screen);
 
-                let frames = mgr.calculate_layout(space, screen, &config);
+                let frames = mgr.calculate_layout(space, screen, &config, Instant::now());
                 let (_, focused) = frames
                     .iter()
                     .find(|(wid, _)| *wid == WindowId::new(pid, idx))
@@ -3869,13 +4127,13 @@ mod tests {
             _ = mgr.handle_event(WindowsOnScreenUpdated(space, pid, make_windows(pid, 4)));
         }
         for &(space, screen, pid) in &screens {
-            _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1)));
+            _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 1), false));
             mgr.update_viewport_for_focus(space, screen, &config, Instant::now());
         }
         let start = Instant::now();
         assert!(!mgr.has_active_scroll_animation(start));
         for &(space, screen, pid) in &screens {
-            _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 4)));
+            _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(pid, 4), false));
             mgr.update_viewport_for_focus(space, screen, &config, start);
         }
         assert!(mgr.has_active_scroll_animation(start));
@@ -3931,10 +4189,10 @@ mod tests {
         let screen = rect(0, 0, 1920, 1080);
         _ = mgr.handle_event(SpaceExposed(space, screen.size));
         _ = mgr.handle_event(WindowsOnScreenUpdated(space, 1, make_windows(1, 4)));
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(1, 1)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(1, 1), false));
         let start = Instant::now() + std::time::Duration::from_secs(10);
         mgr.update_viewport_for_focus(space, screen, &config, start);
-        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(1, 4)));
+        _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(1, 4), false));
         mgr.update_viewport_for_focus(space, screen, &config, start);
 
         let frame_of_4 = |mgr: &LayoutManager, now| {
@@ -4126,7 +4384,7 @@ mod tests {
             let screen = rect(0, 0, 900, 600);
             _ = mgr.handle_event(SpaceExposed(space, screen.size));
             _ = mgr.handle_event(WindowsOnScreenUpdated(space, 1, make_windows(1, windows)));
-            _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(1, 1)));
+            _ = mgr.handle_event(WindowFocused(vec![space], WindowId::new(1, 1), false));
             assert_eq!(mgr.active_layout_kind(space), LayoutKind::Scroll);
             (mgr, space, screen)
         }
@@ -4341,7 +4599,7 @@ mod tests {
             let other = SpaceId::new(2);
             _ = mgr.handle_event(SpaceExposed(other, screen.size));
             _ = mgr.handle_event(WindowsOnScreenUpdated(other, 2, make_windows(2, 3)));
-            _ = mgr.handle_event(WindowFocused(vec![other], WindowId::new(2, 1)));
+            _ = mgr.handle_event(WindowFocused(vec![other], WindowId::new(2, 1), false));
             let o = |idx| Some(WindowId::new(2, idx));
             assert_eq!(mgr.selected_window(other), o(1));
 
@@ -4478,7 +4736,11 @@ mod tests {
                 configure: impl FnOnce(&mut ScrollConfig),
             ) -> (LayoutManager, SpaceId, CGRect) {
                 let (mut mgr, space, screen) = fixture(5, configure);
-                _ = mgr.handle_event(LayoutEvent::WindowFocused(vec![space], WindowId::new(1, 3)));
+                _ = mgr.handle_event(LayoutEvent::WindowFocused(
+                    vec![space],
+                    WindowId::new(1, 3),
+                    false,
+                ));
                 assert_eq!(mgr.selected_window(space), w(3));
                 (mgr, space, screen)
             }

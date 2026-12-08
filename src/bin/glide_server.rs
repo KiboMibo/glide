@@ -1,10 +1,6 @@
 // Copyright The Glide Authors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::backtrace::Backtrace;
-use std::fs::File;
-use std::io::Write;
-use std::panic::PanicHookInfo;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,8 +10,8 @@ use glide_wm::actor::group_bars::GroupBars;
 use glide_wm::actor::layout::LayoutManager;
 use glide_wm::actor::mouse::Mouse;
 use glide_wm::actor::notification_center::NotificationCenter;
+use glide_wm::actor::reactor::saved_state::{self, SavedState, Saver};
 use glide_wm::actor::reactor::{self, Reactor};
-use glide_wm::actor::saved_state::{self, SavedState};
 use glide_wm::actor::server::MessageServer;
 use glide_wm::actor::space_manager::SpaceState;
 use glide_wm::actor::status::Status;
@@ -37,6 +33,8 @@ use tracing::{error, warn};
 #[command(version, name = "glide_server")]
 struct Cli {
     /// Only run the window manager on the current space.
+    ///
+    /// Implies --no-save.
     #[arg(long)]
     one: bool,
 
@@ -67,6 +65,10 @@ struct Cli {
     #[arg(long, overrides_with = "restore")]
     no_restore: bool,
 
+    /// Don't save the layout or enabled spaces, even on save_and_exit.
+    #[arg(long)]
+    no_save: bool,
+
     /// Record reactor events to the specified file path. Overwrites the file if
     /// exists.
     #[arg(long)]
@@ -89,7 +91,7 @@ fn main() {
     let mtm = MainThreadMarker::new().unwrap();
 
     // When run from the command line, alerts won't be visible unless this is called.
-    if !NSApp(mtm).setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+    if !NSApp(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
         warn!("Failed to set activation policy");
     }
 
@@ -107,16 +109,13 @@ fn main() {
             Run \"glide config verify\" on the command line to see errors."
         ));
         println!("{}", alert.messageText());
-        alert.runModal();
+        glide_wm::ui::alert::run_modal(&alert);
         std::process::exit(3);
     };
     config.settings.animate &= !opt.no_animate;
     config.settings.default_disable |= opt.default_disable;
     let config = Arc::new(config);
 
-    if !NSApp(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
-        warn!("Failed to set activation policy");
-    }
     NSApp(mtm).finishLaunching();
 
     if opt.validate {
@@ -165,6 +164,7 @@ fn main() {
         sm_rx,
         skylight_tx,
         restored_spaces,
+        saver(&opt),
     );
 
     let notification_center =
@@ -182,7 +182,7 @@ fn main() {
         wm_controller_tx.clone(),
         updater.sender(),
     );
-    let group_bars = GroupBars::new(config.clone(), group_indicators_rx, mtm);
+    let group_bars = GroupBars::new(config.clone(), group_indicators_rx, events_tx.clone(), mtm);
     let dock = Dock::new(dock_sm_tx);
 
     // TODO: Run on another thread so we don't tie up the main thread.
@@ -213,36 +213,35 @@ impl Cli {
     }
 }
 
-fn restore(opt: &Cli, config: &Arc<Config>) -> (LayoutManager, Option<SpaceState>) {
-    let state_path = saved_state_file();
-    // Layouts saved by older versions don't record the login session that
-    // saved them, so only restore one when asked to. Otherwise set it aside so
-    // it can't be restored later.
-    let legacy_layout = if opt.restore() == Some(true) {
-        saved_state::take_legacy_layout(&restore_file(), boot_time(), config.clone())
-            .unwrap_or_else(|e| {
-                error!("{e:#}");
-                None
-            })
-    } else {
-        if let Err(e) = saved_state::discard(&restore_file()) {
-            error!("Could not discard {}: {e}", restore_file().display());
-        }
-        None
+fn saver(opt: &Cli) -> Option<Saver> {
+    if opt.no_save || opt.one {
+        return None;
+    }
+    let Some(session) = LoginSessionId::current() else {
+        warn!("Not saving state because the login session is unknown");
+        return None;
     };
+    Some(Saver::spawn(saved_state_file(), session))
+}
+
+fn restore(opt: &Cli, config: &Arc<Config>) -> (LayoutManager, Option<SpaceState>) {
     if !opt.restore().unwrap_or(config.settings.auto_restore) {
-        if let Err(e) = saved_state::discard(&state_path) {
-            error!("Could not discard {}: {e}", state_path.display());
-        }
         return (LayoutManager::new(config.clone()), None);
     }
-    match SavedState::take(&state_path, LoginSessionId::current().as_ref(), config.clone()) {
+    let session = LoginSessionId::current();
+    match SavedState::restore(&saved_state_file(), session.as_ref(), config.clone()) {
         Ok(Some(state)) => return (state.layout, Some(state.spaces)),
         Ok(None) => {}
         Err(e) => error!("{e:#}"),
     }
-    if let Some(layout) = legacy_layout {
-        return (layout, None);
+    // Layouts saved by older versions don't record the login session that
+    // saved them, so only restore one when asked to.
+    if opt.restore() == Some(true) {
+        match saved_state::restore_legacy_layout(&restore_file(), boot_time(), config.clone()) {
+            Ok(Some(layout)) => return (layout, None),
+            Ok(None) => {}
+            Err(e) => error!("{e:#}"),
+        }
     }
     (LayoutManager::new(config.clone()), None)
 }
@@ -250,44 +249,10 @@ fn restore(opt: &Cli, config: &Arc<Config>) -> (LayoutManager, Option<SpaceState
 fn install_panic_hook() {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        write_panic_log(&info);
         original_hook(info);
         // Abort on panic instead of propagating panics to the main thread.
         // See Cargo.toml for why we don't use panic=abort everywhere.
         #[cfg(panic = "unwind")]
         std::process::abort();
     }));
-}
-
-fn write_panic_log(info: &PanicHookInfo) {
-    let pid = std::process::id();
-    let filename = format!("/tmp/glide.{pid}.panic.log");
-    let mut file = File::options().append(true).create(true).write(true).open(&filename).unwrap();
-
-    let payload = info
-        .payload()
-        .downcast_ref::<String>()
-        .map(|s| &**s)
-        .or(info.payload().downcast_ref::<&str>().map(|s| &**s))
-        .unwrap_or("Unknown error");
-    let location = info
-        .location()
-        .map(|l| format!(" at {}:{}", l.file(), l.line()))
-        .unwrap_or_default();
-    let thread = std::thread::current();
-    let thread_id = thread.id();
-    let thread_info = match thread.name() {
-        Some(name) => format!("'{name}' {thread_id:?}"),
-        None => format!("{thread_id:?}"),
-    };
-
-    let backtrace = Backtrace::force_capture();
-    let log_message = format!(
-        "thread {thread_info} panicked{location}:\n{payload}\nstack backtrace:\n{backtrace}"
-    );
-
-    if let Err(e) = writeln!(&mut file, "{}", log_message) {
-        eprintln!("Failed to write panic message to file: {}", e);
-    }
-    eprintln!("wrote panic info to {filename}");
 }

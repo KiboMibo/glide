@@ -15,7 +15,6 @@ use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use livesplit_hotkey::Hotkey;
 use macro_rules_attribute::derive;
 use partial::{PartialConfig, ValidationError};
 use regex::{Regex, RegexBuilder};
@@ -25,6 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::actor::wm_controller::WmCommand;
 use crate::model::LayoutKind;
 use crate::model::scratchpad::FractionalRect;
+use crate::sys::hotkey::Hotkey;
 
 pub fn data_dir() -> PathBuf {
     dirs::home_dir().unwrap().join(".glide")
@@ -74,7 +74,62 @@ pub struct Config {
 struct ConfigPartial {
     settings: SettingsPartial,
     window_rules: Option<Vec<WindowRule>>,
-    keys: Option<FxHashMap<String, WmCommandOrDisable>>,
+    #[serde(deserialize_with = "deserialize_keys")]
+    keys: Option<FxHashMap<Hotkey, WmCommandOrDisable>>,
+}
+
+/// Deserialize a `[keys]` table, rejecting two entries that bind the same
+/// hotkey under different spellings.
+fn deserialize_keys<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<FxHashMap<Hotkey, WmCommandOrDisable>>, D::Error> {
+    struct KeysVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for KeysVisitor {
+        type Value = FxHashMap<Hotkey, WmCommandOrDisable>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a table of hotkeys")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut spellings = FxHashMap::default();
+            let mut keys = FxHashMap::default();
+            while let Some(hotkey) = map.next_key_seed(NewHotkey(&mut spellings))? {
+                keys.insert(hotkey, map.next_value()?);
+            }
+            Ok(keys)
+        }
+    }
+
+    deserializer.deserialize_map(KeysVisitor).map(Some)
+}
+
+/// Parse a hotkey, failing if `spellings` already has it, and add its
+/// spelling to `spellings`.
+///
+/// Fail while deserializing the key, so the error points at the key.
+struct NewHotkey<'a>(&'a mut FxHashMap<Hotkey, String>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for NewHotkey<'_> {
+    type Value = Hotkey;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Hotkey, D::Error> {
+        let spelling = String::deserialize(deserializer)?;
+        let hotkey = Hotkey::from_str(&spelling).map_err(|err| {
+            serde::de::Error::custom(format!("Could not parse hotkey {spelling:?}: {err}"))
+        })?;
+        if let Some(earlier) = self.0.get(&hotkey) {
+            return Err(serde::de::Error::custom(format!(
+                "{spelling:?} is the same hotkey as {earlier:?}"
+            )));
+        }
+        self.0.insert(hotkey, spelling);
+        Ok(hotkey)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -239,6 +294,8 @@ pub struct WindowRuleConditions {
 pub struct Experimental {
     #[derive_args(StatusIconExperimentalPartial)]
     pub status_icon: StatusIconExperimental,
+    #[derive_args(GroupBarsExperimentalPartial)]
+    pub group_bars: GroupBarsExperimental,
     #[derive_args(ScrollConfigPartial)]
     pub scroll: ScrollConfig,
 }
@@ -367,14 +424,75 @@ pub struct StatusIconExperimental {
 }
 
 #[derive(PartialConfig!)]
+#[derive_args(GroupBarsExperimentalPartial)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct GroupBarsExperimental {
+    pub style: GroupBarStyle,
+    pub mouse: bool,
+    pub show_titles: bool,
+    pub show_icons: bool,
+    pub text_color: Color,
+    pub inactive_text_color: Color,
+    pub hover_color: Color,
+    pub close_color: Color,
+    pub close_background_color: Color,
+}
+
+#[derive(PartialConfig!)]
 #[derive_args(GroupBarsPartial)]
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct GroupBars {
     pub enable: bool,
     pub thickness: f64,
+    pub gap: f64,
     pub horizontal_placement: HorizontalPlacement,
     pub vertical_placement: VerticalPlacement,
+    pub selected_color: Color,
+    pub inactive_selected_color: Color,
+    pub background_color: Color,
+    pub inactive_background_color: Color,
+    pub border_color: Color,
+    pub border_width: f64,
+    pub corner_radius: f64,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, serde_with::DeserializeFromStr, serde_with::SerializeDisplay,
+)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl FromStr for Color {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bytes = s.strip_prefix('#').and_then(|h| hex::decode(h).ok());
+        match bytes.as_deref() {
+            Some(&[r, g, b]) => Ok(Color { r, g, b, a: 255 }),
+            Some(&[r, g, b, a]) => Ok(Color { r, g, b, a }),
+            _ => Err(format!(
+                "invalid color {s:?}; expected \"#RRGGBB\" or \"#RRGGBBAA\""
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for Color {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", hex::encode_upper([self.r, self.g, self.b, self.a]))
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupBarStyle {
+    Solid,
+    Glass,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
@@ -410,17 +528,11 @@ impl ConfigPartial {
                 WmCommandOrDisable::WmCommand(wm_command) => wm_command,
                 WmCommandOrDisable::Disable(_) => continue,
             };
-            let Ok(hotkey) = Hotkey::from_str(&key) else {
-                return Err(SpannedError {
-                    message: format!("Could not parse hotkey: {key}"),
-                    span: None,
-                });
-            };
             validate_command(&cmd).map_err(|message| SpannedError {
                 message: format!("keys.{key:?}: {message}"),
                 span: None,
             })?;
-            keys.push((hotkey, cmd));
+            keys.push((key, cmd));
         }
         let window_rules: Vec<WindowRule> = self
             .window_rules
@@ -449,11 +561,9 @@ impl ConfigPartial {
                 });
             }
         }
-        Ok(Config {
-            settings: self.settings.validate()?,
-            window_rules,
-            keys,
-        })
+        let mut settings = self.settings.validate()?;
+        settings.group_bars.gap = settings.group_bars.gap.max(0.0);
+        Ok(Config { settings, window_rules, keys })
     }
 
     fn merge(low: Self, high: Self) -> Self {
@@ -580,6 +690,26 @@ mod tests {
     use crate::actor::wm_controller::WmCmd;
 
     #[test]
+    fn parse_color() {
+        let c: Color = "#0080ff".parse().unwrap();
+        assert_eq!(
+            c,
+            Color {
+                r: 0,
+                g: 0x80,
+                b: 0xFF,
+                a: 0xFF
+            }
+        );
+        let c: Color = "#FFFFFF33".parse().unwrap();
+        assert_eq!(c.a, 0x33);
+        assert_eq!(c.to_string(), "#FFFFFF33");
+        for bad in ["0080FF", "#0080F", "#0080FF1", "#GG80FF"] {
+            assert!(bad.parse::<Color>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn default_config_is_valid() {
         Config::default();
     }
@@ -587,6 +717,12 @@ mod tests {
     #[test]
     fn default_settings_match_unspecified_setting_values() {
         assert_eq!(Config::default().settings, Config::parse("").unwrap().settings);
+    }
+
+    #[test]
+    fn negative_group_bar_gap_is_clamped() {
+        let config = Config::parse("settings.group_bars.gap = -5").unwrap();
+        assert_eq!(config.settings.group_bars.gap, 0.0);
     }
 
     #[test]
@@ -1087,7 +1223,10 @@ mod tests {
             let err = parse_toggle(&format!("name = {name:?}")).unwrap_err();
             assert!(err.message.contains("name must not be empty"), "{}", err.message);
             assert!(
-                err.message.starts_with(r#"keys."Meta + Alt + K": "#),
+                err.message.starts_with(&format!(
+                    "keys.{:?}: ",
+                    "Meta + Alt + K".parse::<Hotkey>().unwrap()
+                )),
                 "{}",
                 err.message
             );
@@ -1171,27 +1310,28 @@ mod tests {
         )
         .unwrap();
         let cmd = |key: &str| {
+            let key = key.parse::<Hotkey>().unwrap();
             &config
                 .keys
                 .iter()
-                .find(|(hk, _)| hk.to_string() == key)
+                .find(|(hk, _)| hk == &key)
                 .unwrap_or_else(|| panic!("{key} should be present"))
                 .1
         };
         let WmCommand::ReactorCommand(ReactorCommand::Reactor(
             crate::actor::reactor::ReactorCommand::ToggleScratchpad { name, launch },
-        )) = cmd("Alt + Meta + KeyK")
+        )) = cmd("Cmd + Alt + K")
         else {
-            panic!("unexpected command: {:?}", cmd("Alt + Meta + KeyK"));
+            panic!("unexpected command: {:?}", cmd("Cmd + Alt + K"));
         };
         assert_eq!(name, "k");
         assert_eq!(launch.as_deref(), Some("com.x"));
 
         let WmCommand::ReactorCommand(ReactorCommand::Reactor(
             crate::actor::reactor::ReactorCommand::ToggleScratchpad { name, launch },
-        )) = cmd("Alt + Meta + KeyJ")
+        )) = cmd("Cmd + Alt + J")
         else {
-            panic!("unexpected command: {:?}", cmd("Alt + Meta + KeyJ"));
+            panic!("unexpected command: {:?}", cmd("Cmd + Alt + J"));
         };
         assert_eq!(name, "j");
         assert_eq!(launch, &None);
@@ -1231,14 +1371,14 @@ mod tests {
             .filter_map(|(key, cmd)| match cmd {
                 WmCommand::ReactorCommand(ReactorCommand::Reactor(
                     crate::actor::reactor::ReactorCommand::ToggleScratchpad { name, launch },
-                )) => Some((key.to_string(), name.as_str(), launch.as_deref())),
+                )) => Some((key, name.as_str(), launch.as_deref())),
                 _ => None,
             })
             .collect();
         assert_eq!(
             commands,
             [(
-                "Alt + Meta + KeyK".to_owned(),
+                &"Cmd + Alt + K".parse::<Hotkey>().unwrap(),
                 "keyguard",
                 Some("com.artemchep.keyguard")
             )]
@@ -1379,6 +1519,78 @@ mod tests {
         assert!(!config.keys.iter().any(|(hk, _)| hk.to_string() == "Alt + KeyH"));
         // But other default keys should still be present
         assert!(config.keys.iter().any(|(hk, _)| hk.to_string() == "Alt + KeyJ"));
+    }
+
+    #[test]
+    fn disable_matches_default_key_written_differently() {
+        let config = Config::parse(
+            r#"
+            [settings]
+            default_keys = true
+
+            [keys]
+            "Option + KeyH" = "disable"
+            "Shift + Alt + H" = "disable"
+            "#,
+        )
+        .unwrap();
+
+        let bound = |name: &str| config.keys.iter().any(|(hk, _)| hk.to_string() == name);
+        assert!(!bound("Alt + KeyH"));
+        assert!(!bound("Alt + Shift + KeyH"));
+        assert!(bound("Alt + KeyJ"));
+    }
+
+    #[test]
+    fn override_replaces_default_key_written_differently() {
+        let config = Config::parse(
+            r#"
+            [settings]
+            default_keys = true
+
+            [keys]
+            "Option + KeyH" = "debug"
+            "#,
+        )
+        .unwrap();
+
+        let bindings: Vec<_> =
+            config.keys.iter().filter(|(hk, _)| hk.to_string() == "Alt + KeyH").collect();
+        assert_eq!(bindings.len(), 1, "{bindings:?}");
+        assert!(format!("{:?}", bindings[0].1).contains("Debug"), "{bindings:?}");
+    }
+
+    #[test]
+    fn invalid_hotkey_is_reported_with_its_location() {
+        let input = r#"
+            [keys]
+            "Alt + Nope" = "debug"
+            "#;
+        let err = Config::parse(input).unwrap_err();
+        assert!(
+            err.message.contains(r#"Could not parse hotkey "Alt + Nope""#),
+            "unexpected error: {}",
+            err.message
+        );
+        let span = err.span.expect("error should have a span");
+        assert!(input[span].contains("Alt + Nope"));
+    }
+
+    #[test]
+    fn same_hotkey_spelled_twice_is_an_error() {
+        let input = r#"
+            [keys]
+            "Alt + H" = "debug"
+            "Option + KeyH" = "debug"
+            "#;
+        let err = Config::parse(input).unwrap_err();
+        assert!(
+            err.message.contains(r#""Option + KeyH" is the same hotkey as "Alt + H""#),
+            "unexpected error: {}",
+            err.message
+        );
+        let span = err.span.expect("error should have a span");
+        assert!(input[span].contains("Option + KeyH"));
     }
 
     #[test]

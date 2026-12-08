@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use serde::{Deserialize, Serialize};
 
-use crate::actor::app::{WindowId, pid_t};
+use crate::sys::app::pid_t;
+use crate::sys::window_server::WindowId;
 
 /// A rectangle expressed as fractions of a screen's size.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]

@@ -9,8 +9,9 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use tokio::sync::mpsc;
 
 use super::TransactionId;
-use crate::actor::app::{AppThreadHandle, Request, WindowId};
+use crate::actor::app::{AppThreadHandle, Request};
 use crate::sys::timer::Timer;
+use crate::sys::window_server::WindowId;
 
 pub type Sender = mpsc::UnboundedSender<Message>;
 pub type Receiver = mpsc::UnboundedReceiver<Message>;
@@ -29,6 +30,8 @@ pub enum Message {
     /// user resize. If the window takes part in the scroll animation, it ends
     /// at this frame.
     ScrollWindowFrame(WindowId, CGRect),
+    /// Jump the active animation, if any, to its final frames.
+    FinishActive,
 }
 
 impl Message {
@@ -38,7 +41,7 @@ impl Message {
             | Message::SkipToEnd(animation)
             | Message::ScrollFrame(animation)
             | Message::ScrollEnd(animation) => animation,
-            Message::ScrollWindowFrame(..) => Animation::new(),
+            Message::ScrollWindowFrame(..) | Message::FinishActive => Animation::new(),
         }
     }
 }
@@ -82,6 +85,10 @@ struct AnimatedWindow {
 }
 
 impl AnimatedWindow {
+    fn writes_done(&self) {
+        _ = self.handle.send(Request::FrameWritesDone(self.wid, self.txid));
+    }
+
     fn frame_after(&self, frame: u32, total_frames: u32) -> CGRect {
         if frame == 0 {
             return if self.is_focus {
@@ -139,7 +146,7 @@ impl AnimationManager {
         match message {
             Message::Replace(_) | Message::SkipToEnd(_) => self.end_scroll(),
             Message::ScrollFrame(_) | Message::ScrollEnd(_) => self.finish_active(),
-            Message::ScrollWindowFrame(..) => (),
+            Message::ScrollWindowFrame(..) | Message::FinishActive => (),
         }
         match message {
             Message::Replace(animation) => {
@@ -184,6 +191,7 @@ impl AnimationManager {
                             window.finish,
                             window.txid,
                         ));
+                        window.writes_done();
                     }
                 }
                 self.end_scroll();
@@ -193,6 +201,11 @@ impl AnimationManager {
                 if let Some(sent) = self.scrolling.get_mut(&wid) {
                     sent.frame = frame;
                 }
+                None
+            }
+            Message::FinishActive => {
+                self.finish_active();
+                self.end_scroll();
                 None
             }
         }
@@ -211,6 +224,7 @@ impl AnimationManager {
                 txid,
             });
             _ = handle.send(Request::EndWindowAnimation(wid));
+            _ = handle.send(Request::FrameWritesDone(wid, txid));
         }
     }
 
@@ -305,6 +319,7 @@ impl Animation {
             _ = window
                 .handle
                 .send(Request::SetWindowFrame(window.wid, window.finish, window.txid));
+            window.writes_done();
         }
     }
 
@@ -346,6 +361,7 @@ impl Animation {
                 txid: window.txid,
             });
             _ = window.handle.send(Request::EndWindowAnimation(window.wid));
+            window.writes_done();
         }
     }
 
@@ -371,6 +387,7 @@ impl Animation {
     fn end(&self) {
         for window in &self.windows {
             _ = window.handle.send(Request::EndWindowAnimation(window.wid));
+            window.writes_done();
         }
     }
 
@@ -506,6 +523,36 @@ mod tests {
             }
             _ => panic!("expected AnimationFrame, got {request:?}"),
         }
+    }
+
+    #[test]
+    fn finish_active_jumps_to_final_frame() {
+        let (tx, mut rx) = unbounded_channel();
+        let handle = AppThreadHandle::new_for_test(tx);
+        let wid = WindowId::new(1, 1);
+        let finish = rect(50.0, 60.0, 10.0, 10.0);
+        let mut manager = AnimationManager::new();
+        manager.handle_message(Message::Replace(animation(
+            &handle,
+            wid,
+            rect(0.0, 0.0, 10.0, 10.0),
+            finish,
+        )));
+        manager.tick();
+        _ = collect_requests(&mut rx);
+
+        assert_eq!(manager.handle_message(Message::FinishActive), None);
+        let requests = collect_requests(&mut rx);
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_animation_frame(&requests[0], wid, finish);
+        assert!(matches!(requests[1], Request::EndWindowAnimation(req_wid) if req_wid == wid));
+        assert!(matches!(
+            requests[2],
+            Request::FrameWritesDone(req_wid, txid)
+                if req_wid == wid && txid == TransactionId::default()
+        ));
+        assert!(manager.active.is_none());
+        assert_eq!(manager.tick(), None);
     }
 
     #[test]
@@ -645,11 +692,50 @@ mod tests {
         manager.handle_message(Message::SkipToEnd(second));
 
         let requests = collect_requests(&mut rx);
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 6);
         assert!(matches!(requests[0], Request::BeginWindowAnimation(req_wid) if req_wid == wid));
         assert_animation_frame(&requests[1], wid, rect(50.0, 60.0, 10.0, 10.0));
         assert!(matches!(requests[2], Request::EndWindowAnimation(req_wid) if req_wid == wid));
-        assert_set_window_frame(&requests[3], wid, rect(80.0, 90.0, 10.0, 10.0));
+        assert_writes_done(&requests[3], wid);
+        assert_set_window_frame(&requests[4], wid, rect(80.0, 90.0, 10.0, 10.0));
+        assert_writes_done(&requests[5], wid);
+    }
+
+    #[test]
+    fn it_marks_writes_done_after_an_animation_ends() {
+        let (tx, mut rx) = unbounded_channel();
+        let handle = AppThreadHandle::new_for_test(tx);
+        let wid = WindowId::new(1, 1);
+        let mut manager = AnimationManager::new();
+        manager.handle_message(Message::Replace(animation(
+            &handle,
+            wid,
+            rect(0.0, 0.0, 10.0, 10.0),
+            rect(50.0, 60.0, 10.0, 10.0),
+        )));
+        while manager.active.is_some() {
+            manager.tick();
+        }
+
+        let requests = collect_requests(&mut rx);
+        let [.., end, done] = requests.as_slice() else {
+            panic!("too few requests")
+        };
+        assert!(matches!(end, Request::EndWindowAnimation(req_wid) if *req_wid == wid));
+        assert_writes_done(done, wid);
+        let done_count =
+            requests.iter().filter(|r| matches!(r, Request::FrameWritesDone(..))).count();
+        assert_eq!(done_count, 1, "only the final write should be marked done");
+    }
+
+    fn assert_writes_done(request: &Request, wid: WindowId) {
+        match request {
+            Request::FrameWritesDone(req_wid, txid) => {
+                assert_eq!(*req_wid, wid);
+                assert_eq!(*txid, TransactionId::default());
+            }
+            _ => panic!("expected FrameWritesDone, got {request:?}"),
+        }
     }
 
     #[test]
@@ -698,12 +784,15 @@ mod tests {
         collect_requests(&mut rx);
         manager.handle_message(Message::ScrollEnd(last));
         let requests = collect_requests(&mut rx);
-        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert_eq!(requests.len(), 8, "{requests:?}");
         assert_set_window_frame(&requests[0], wid2, rect(5.0, 20.0, 10.0, 10.0));
-        assert_animation_frame(&requests[1], wid1, rect(30.0, 0.0, 10.0, 10.0));
-        assert!(matches!(requests[2], Request::EndWindowAnimation(w) if w == wid1));
-        assert_animation_frame(&requests[3], wid3, rect(1.0, 40.0, 10.0, 10.0));
-        assert!(matches!(requests[4], Request::EndWindowAnimation(w) if w == wid3));
+        assert_writes_done(&requests[1], wid2);
+        assert_animation_frame(&requests[2], wid1, rect(30.0, 0.0, 10.0, 10.0));
+        assert!(matches!(requests[3], Request::EndWindowAnimation(w) if w == wid1));
+        assert_writes_done(&requests[4], wid1);
+        assert_animation_frame(&requests[5], wid3, rect(1.0, 40.0, 10.0, 10.0));
+        assert!(matches!(requests[6], Request::EndWindowAnimation(w) if w == wid3));
+        assert_writes_done(&requests[7], wid3);
         assert!(manager.scrolling.is_empty());
     }
 
@@ -729,9 +818,10 @@ mod tests {
 
         manager.handle_message(Message::ScrollEnd(Animation::new()));
         let requests = collect_requests(&mut rx);
-        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests.len(), 3, "{requests:?}");
         assert_animation_frame(&requests[0], wid1, user_frame);
         assert!(matches!(requests[1], Request::EndWindowAnimation(w) if w == wid1));
+        assert_writes_done(&requests[2], wid1);
     }
 
     #[test]
@@ -757,7 +847,8 @@ mod tests {
         let requests = collect_requests(&mut rx);
         assert_animation_frame(&requests[0], wid, rect(10.0, 0.0, 10.0, 10.0));
         assert!(matches!(requests[1], Request::EndWindowAnimation(w) if w == wid));
-        assert!(matches!(requests[2], Request::BeginWindowAnimation(w) if w == wid));
+        assert_writes_done(&requests[2], wid);
+        assert!(matches!(requests[3], Request::BeginWindowAnimation(w) if w == wid));
     }
 
     #[test]
@@ -781,11 +872,12 @@ mod tests {
             rect(40.0, 0.0, 10.0, 10.0),
         )));
         let requests = collect_requests(&mut rx);
-        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert_eq!(requests.len(), 5, "{requests:?}");
         assert_animation_frame(&requests[0], wid, rect(50.0, 0.0, 10.0, 10.0));
         assert!(matches!(requests[1], Request::EndWindowAnimation(w) if w == wid));
-        assert!(matches!(requests[2], Request::BeginWindowAnimation(w) if w == wid));
-        assert_animation_pos(&requests[3], wid, CGPoint::new(40.0, 0.0));
+        assert_writes_done(&requests[2], wid);
+        assert!(matches!(requests[3], Request::BeginWindowAnimation(w) if w == wid));
+        assert_animation_pos(&requests[4], wid, CGPoint::new(40.0, 0.0));
         assert!(manager.active.is_none());
     }
 
@@ -906,6 +998,31 @@ mod tests {
         assert_eq!(final_frames(&requests), expected);
         let ended = requests.iter().filter(|r| matches!(r, Request::EndWindowAnimation(_))).count();
         assert_eq!(ended, 3);
+    }
+
+    #[test]
+    fn finish_active_ends_scroll_at_its_last_frames() {
+        let (tx, mut rx) = unbounded_channel();
+        let handle = AppThreadHandle::new_for_test(tx);
+        let wids = [
+            WindowId::new(1, 1),
+            WindowId::new(1, 2),
+            WindowId::new(1, 3),
+        ];
+        let mut manager = AnimationManager::new();
+        let expected = scroll_with_sized_frames_mid_way(&mut manager, &handle, wids);
+
+        manager.handle_message(Message::FinishActive);
+        let requests = collect_requests(&mut rx);
+        assert_eq!(final_frames(&requests), expected);
+        for wid in wids {
+            let terminal = requests.windows(2).filter(|pair| {
+                matches!(pair, [Request::EndWindowAnimation(ended), Request::FrameWritesDone(done, _)]
+                    if *ended == wid && *done == wid)
+            }).count();
+            assert_eq!(terminal, 1, "{wid:?}: {requests:?}");
+        }
+        assert!(manager.scrolling.is_empty());
     }
 
     fn scroll_frame(handle: &AppThreadHandle, frames: &[(WindowId, CGRect, u32)]) -> Animation {
@@ -1033,8 +1150,9 @@ mod tests {
             frame,
         )));
         let second = collect_requests(&mut rx);
-        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second.len(), 2, "{second:?}");
         assert_set_window_frame(&second[0], wid, frame);
+        assert_writes_done(&second[1], wid);
         assert!(manager.scrolling.is_empty());
     }
 
@@ -1062,13 +1180,14 @@ mod tests {
                 Request::AnimationFrame { set_size: false, .. } => "move",
                 Request::AnimationFrame { set_size: true, .. } => "sized",
                 Request::EndWindowAnimation(_) => "end",
+                Request::FrameWritesDone(..) => "done",
                 _ => "other",
             })
             .collect::<Vec<_>>();
         assert_eq!(
             kinds,
             [
-                "begin", "move", "sized", "end", "begin", "move", "sized", "end"
+                "begin", "move", "sized", "end", "done", "begin", "move", "sized", "end", "done"
             ]
         );
         assert_eq!(final_frames(&requests)[&wid], rect(20.0, 0.0, 10.0, 10.0));

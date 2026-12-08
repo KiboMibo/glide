@@ -19,14 +19,12 @@ use glide_wm::actor::{self, reactor};
 use glide_wm::sys::app::{AXUIElementExt, AppInfo, NSRunningApplicationExt, WindowInfo};
 use glide_wm::sys::event::{self, get_mouse_pos};
 use glide_wm::sys::executor::Executor;
+use glide_wm::sys::hotkey::{Hotkey, HotkeyTap};
 use glide_wm::sys::screen::{self, ScreenCache};
 use glide_wm::sys::window_server::{
     self, SkylightConnection, WindowServerId, get_window, kCGSWindowCreated,
 };
-use glide_wm::sys::{
-    space_move, {self},
-};
-use livesplit_hotkey::{ConsumePreference, Modifiers};
+use glide_wm::sys::{self, space_move};
 use objc2_app_kit::{
     NSRunningApplication, NSScreen, NSWindow, NSWindowNumberListOptions, NSWorkspace,
 };
@@ -116,6 +114,9 @@ enum WindowServer {
         /// Whether to show the raw window dictionaries. Implies --all.
         #[arg(short, long)]
         raw: bool,
+        /// Query windows for specific space IDs via SLSCopyWindowsWithOptionsAndTags.
+        #[arg(long, value_delimiter = ',')]
+        spaces: Vec<u64>,
     },
     #[command()]
     Get { id: u32 },
@@ -306,8 +307,21 @@ async fn main() -> anyhow::Result<()> {
         Command::App(App::Run { pid_or_bundle }) => {
             run_app_actor(pid_or_bundle).await?;
         }
-        Command::WindowServer(WindowServer::List { all, raw }) => {
-            if raw {
+        Command::WindowServer(WindowServer::List { all, raw, spaces }) => {
+            if !spaces.is_empty() {
+                let space_ids: Vec<_> = spaces
+                    .into_iter()
+                    .map(|id| {
+                        let nz = std::num::NonZeroU64::new(id).expect("space id must be non-zero");
+                        screen::SpaceId::from_non_zero(nz)
+                    })
+                    .collect();
+                for window in window_server::get_windows_for_spaces(&space_ids) {
+                    if all || window.layer == 0 {
+                        println!("{window:?}");
+                    }
+                }
+            } else if raw {
                 for window in window_server::get_visible_windows_raw().iter() {
                     println!("{window:?}");
                 }
@@ -344,29 +358,21 @@ async fn main() -> anyhow::Result<()> {
             })?;
         }
         Command::Mouse(Mouse::Clicks) => {
-            use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
-            use core_graphics::event::{
-                CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
+            use glide_wm::sys::event_tap::EventTap;
+            use objc2_core_foundation::CFRunLoop;
+            use objc2_core_graphics::{
+                CGEvent, CGEventTapLocation, CGEventTapPlacement, CGEventType,
             };
-            let current = CFRunLoop::get_current();
-            match CGEventTap::new(
-                CGEventTapLocation::HID,
+
+            let tap = EventTap::new(
+                CGEventTapLocation::HIDEventTap,
                 CGEventTapPlacement::HeadInsertEventTap,
-                CGEventTapOptions::Default,
-                vec![CGEventType::LeftMouseUp],
-                |_a, _b, d| {
-                    println!("{:?}", d.location());
-                    core_graphics::event::CallbackResult::Keep
-                },
-            ) {
-                Ok(tap) => unsafe {
-                    let loop_source = tap.mach_port().create_runloop_source(0).unwrap();
-                    current.add_source(&loop_source, kCFRunLoopCommonModes);
-                    tap.enable();
-                    CFRunLoop::run_current();
-                },
-                Err(_) => assert!(false),
-            }
+                &[CGEventType::LeftMouseUp],
+                |_event_type, event| println!("{:?}", CGEvent::location(Some(event))),
+            )
+            .context("could not create event tap")?;
+            tap.enable();
+            CFRunLoop::run();
         }
         Command::Mouse(Mouse::Hide) => {
             window_server::allow_hide_mouse().unwrap();
@@ -407,7 +413,7 @@ fn watch_notifications(
         let (connection, requested) = (connection.clone(), requested.clone());
         move |wsid: WindowServerId| match connection.borrow_mut().add_window(wsid) {
             Ok(()) => requested.set(requested.get() + 1),
-            Err(e) => println!("Could not request notifications for {wsid:?}: {e}"),
+            Err(e) => println!("Could not request notifications for {wsid:?}: {e:?}"),
         }
     };
 
@@ -483,7 +489,7 @@ fn notification_window(data: &[u8]) -> Option<WindowServerId> {
 /// Polls each source of "what has keyboard focus" and prints them when any of
 /// them changes.
 fn watch_focus(interval: Duration) {
-    use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
 
     let system_wide = AXUIElement::system_wide();
     // A hung app must not stall the probe.
@@ -520,7 +526,7 @@ fn watch_focus(interval: Duration) {
             last_summary = Instant::now();
         }
         // NSWorkspace learns about activation from the run loop.
-        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, interval, false);
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, interval.as_secs_f64(), false);
     }
 }
 
@@ -679,14 +685,9 @@ async fn run_app_actor(pid_or_bundle: String) -> anyhow::Result<()> {
 
 fn inspect(mtm: MainThreadMarker) {
     let (tx, rx) = unbounded_channel();
-    let hook =
-        livesplit_hotkey::Hook::with_consume_preference(ConsumePreference::MustConsume).unwrap();
-    let key = event::Hotkey {
-        key_code: event::KeyCode::KeyI,
-        modifiers: Modifiers::ALT | Modifiers::SHIFT,
-    };
-    hook.register(key, move || _ = tx.send(())).unwrap();
-    println!("Press {key:?} to inspect the window under the mouse");
+    let key: Hotkey = "Alt + Shift + KeyI".parse().unwrap();
+    let _tap = HotkeyTap::new([(key, ())], move |_, ()| _ = tx.send(())).unwrap();
+    println!("Press {key} to inspect the window under the mouse");
     Executor::run(inspect_inner(rx, mtm));
 }
 

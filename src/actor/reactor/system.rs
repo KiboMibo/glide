@@ -13,14 +13,13 @@ use std::time::{Duration, Instant};
 use tracing::info;
 
 use super::{Event, Sender, SpaceMoveId};
-use crate::actor::app::WindowId;
 use crate::actor::{self, window_server};
 use crate::model::scratchpad::PendingShowId;
 use crate::sys::app::{self, LaunchError, pid_t};
 use crate::sys::screen::SpaceId;
 use crate::sys::space_move::{self, SpaceMoveError};
 use crate::sys::timer::Timer;
-use crate::sys::window_server::WindowServerId;
+use crate::sys::window_server::{WindowId, WindowServerId};
 
 /// How long a scratchpad window may take to appear after its app is launched
 /// before it is no longer shown automatically.

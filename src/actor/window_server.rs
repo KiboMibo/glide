@@ -10,16 +10,16 @@ use std::time::{Duration, Instant};
 use objc2::MainThreadMarker;
 use tracing::{debug, instrument, warn};
 
-pub use crate::actor::app::pid_t;
-use crate::actor::app::{self, AppInfo, AppThreadHandle, Quiet, WindowId, WindowInfo};
+use crate::actor::app::{self, AppInfo, AppThreadHandle, Quiet, WindowInfo};
 use crate::actor::{self, reactor, space_manager, wm_controller};
 use crate::collections::HashMap;
+pub use crate::sys::app::pid_t;
 use crate::sys::event::MouseState;
 use crate::sys::screen::{NSScreenInfo, ScreenCache, ScreenInfo, ScreenSpace, SpaceId};
 use crate::sys::timer::Timer;
 use crate::sys::window_server::{
-    self as sys_ws, SkylightConnection, SkylightNotifier, WindowServerId, WindowsOnScreen,
-    kCGSWindowIsTerminated,
+    self as sys_ws, SkylightConnection, SkylightNotifier, WindowId, WindowServerId,
+    WindowsOnScreen, kCGSWindowIsTerminated,
 };
 
 /// CGWindowLevel values for windows we care about. Everything else (e.g.
@@ -41,15 +41,15 @@ const VISIBLE_WINDOWS_RECHECK_DELAY: Duration = Duration::from_millis(250);
 /// server before sending them on to the Reactor via the SpaceManager.
 pub struct WindowServer {
     screen_cache: ScreenCache,
-    /// Window server IDs currently visible on screen.
-    visible_window_ids: Vec<WindowServerId>,
+    /// Window server IDs and layers currently visible on screen.
+    visible_windows: Vec<(WindowServerId, i32)>,
     sm_tx: space_manager::Sender,
     wm_tx: wm_controller::Sender,
     skylight_tx: SkylightSender,
     /// Apps whose visible windows are checked again at `recheck_at`.
     recheck_pids: BTreeSet<pid_t>,
-    /// When to check the visible windows again. Each change postpones it, so a
-    /// burst of changes is checked once.
+    /// When to check the visible windows again. Later changes share the
+    /// pending recheck instead of postponing it.
     recheck_at: Option<Instant>,
     screen_config_retry_attempt: u8,
     screen_config_retry_pending: bool,
@@ -123,7 +123,7 @@ impl WindowServer {
     ) -> Self {
         Self {
             screen_cache: ScreenCache::new(),
-            visible_window_ids: vec![],
+            visible_windows: vec![],
             sm_tx,
             wm_tx,
             skylight_tx,
@@ -155,7 +155,7 @@ impl WindowServer {
     }
 
     #[instrument(skip(self))]
-    fn on_event(&mut self, event: Event, now: Instant) {
+    pub(crate) fn on_event(&mut self, event: Event, now: Instant) {
         match event {
             Event::RegisterWindow(wsid, wid, tx) => {
                 self.skylight_tx.send(SkylightRequest::TrackWindow(wsid, wid, tx));
@@ -171,17 +171,25 @@ impl WindowServer {
                 self.handle_screen_parameters(screens);
             }
             Event::SpaceChanged | Event::RequestSpaceRefresh => {
-                let spaces = self.send_current_spaces(self.screen_cache.get_current_spaces());
-                let on_screen = self.get_windows_on_screen();
+                let current_spaces = self.screen_spaces();
+                let on_screen = self.get_windows_for_spaces(&current_spaces);
+                let spaces = self.send_current_spaces(current_spaces);
                 self.sm_tx.send(space_manager::Event::SpaceChanged(spaces, on_screen));
             }
             Event::WindowCreated(wid, info, mouse_state) => {
                 let pid = wid.pid;
-                self.send_reactor_event(reactor::Event::WindowCreated(wid, info, mouse_state));
+                let server_info = info.sys_id.and_then(|wsid| self.get_window(wsid));
+                self.send_reactor_event(reactor::Event::WindowCreated(
+                    wid,
+                    info,
+                    mouse_state,
+                    server_info,
+                ));
                 self.send_windows_on_screen_if_changed(Some(pid));
                 self.send_reactor_event(reactor::Event::WindowBecameVisible(wid));
             }
             Event::ApplicationMainWindowChanged(pid, wid, quiet) => {
+                self.send_windows_on_screen_if_changed(Some(pid));
                 self.send_reactor_event(reactor::Event::ApplicationMainWindowChanged(
                     pid, wid, quiet,
                 ));
@@ -197,7 +205,8 @@ impl WindowServer {
                 main_window,
                 visible_windows,
             } => {
-                let on_screen = self.get_windows_on_screen();
+                let spaces = self.screen_spaces();
+                let on_screen = self.get_windows_for_spaces(&spaces);
                 self.send_reactor_event(reactor::Event::WindowsOnScreenUpdated {
                     pid: Some(pid),
                     on_screen,
@@ -212,6 +221,9 @@ impl WindowServer {
                 });
             }
             Event::ReactorEvent(event) => {
+                if let reactor::Event::ApplicationActivated(pid, _) = event {
+                    self.send_windows_on_screen_if_changed(Some(pid));
+                }
                 let hidden_changed = match event {
                     reactor::Event::ApplicationHiddenChanged(pid, _) => Some(pid),
                     _ => None,
@@ -244,6 +256,20 @@ impl WindowServer {
         }
     }
 
+    #[cfg(not(test))]
+    fn screen_spaces(&self) -> Vec<Option<ScreenSpace>> {
+        self.screen_cache.get_current_spaces()
+    }
+
+    #[cfg(test)]
+    fn screen_spaces(&self) -> Vec<Option<ScreenSpace>> {
+        with_mock_system(|sys| sys.screen_spaces())
+            .unwrap_or_else(|| MOCK_SCREEN_SPACES.with(|s| s.borrow().clone()))
+            .into_iter()
+            .map(|space| space.map(|id| ScreenSpace { id, fullscreen: false }))
+            .collect()
+    }
+
     fn handle_screen_parameters(&mut self, ns_screens: Vec<NSScreenInfo>) {
         let Some((screens, converter)) = self.screen_cache.update_screen_config(ns_screens) else {
             self.schedule_screen_config_retry();
@@ -258,10 +284,11 @@ impl WindowServer {
         // identical configuration is also reported after the system restacks
         // windows, and that is our cue to put them back. Compare the order
         // alone, so windows that are merely moving don't count as a change.
-        let on_screen = self.get_windows_on_screen();
+        let spaces = self.screen_spaces();
+        let on_screen = self.get_windows_for_spaces(&spaces);
         let config = ScreenConfig {
             screens,
-            spaces: self.screen_cache.get_current_spaces(),
+            spaces,
             visible: on_screen.visible.clone(),
         };
         if self.last_screen_config.as_ref() == Some(&config) {
@@ -285,7 +312,10 @@ impl WindowServer {
     /// Tells the Reactor which space each screen shows, before the space
     /// manager reports only the managed ones. Returns the space ids.
     fn send_current_spaces(&self, spaces: Vec<Option<ScreenSpace>>) -> Vec<Option<SpaceId>> {
-        let ids = spaces.iter().map(|space| space.map(|space| space.id)).collect();
+        let ids = spaces
+            .iter()
+            .map(|space| space.filter(|space| !space.fullscreen).map(|space| space.id))
+            .collect();
         self.send_reactor_event(reactor::Event::ScreenSpacesChanged(spaces));
         ids
     }
@@ -320,33 +350,60 @@ impl WindowServer {
     }
 
     /// Queries the window server for visible windows and sends a
-    /// `WindowsOnScreenUpdated` event if the list changed.
+    /// `WindowsOnScreenUpdated` event if the list or any window's layer changed.
     fn send_windows_on_screen_if_changed(&mut self, pid: Option<pid_t>) {
-        let prev = mem::take(&mut self.visible_window_ids);
-        let on_screen = self.get_windows_on_screen();
-        if self.visible_window_ids != prev {
+        let prev = mem::take(&mut self.visible_windows);
+        let spaces = self.screen_spaces();
+        let on_screen = self.get_windows_for_spaces(&spaces);
+        if self.visible_windows != prev {
             self.send_reactor_event(reactor::Event::WindowsOnScreenUpdated { pid, on_screen });
         }
     }
 
-    fn get_windows_on_screen(&mut self) -> WindowsOnScreen {
+    fn get_windows_for_spaces(&mut self, spaces: &[Option<ScreenSpace>]) -> WindowsOnScreen {
+        let space_ids: Vec<SpaceId> = spaces
+            .iter()
+            .flatten()
+            .filter(|space| !space.fullscreen)
+            .map(|space| space.id)
+            .collect();
         let windows: Vec<_> = self
-            .get_all_visible_windows()
+            .query_windows_for_spaces(&space_ids)
             .into_iter()
             .filter(|w| matches!(w.layer, LAYER_NORMAL | LAYER_FLOATING | LAYER_STATUS))
             .collect();
-        self.visible_window_ids = windows.iter().map(|w| w.id).collect();
+        self.visible_windows = windows.iter().map(|w| (w.id, w.layer)).collect();
         WindowsOnScreen::new(windows)
     }
 
     #[cfg(not(test))]
-    fn get_all_visible_windows(&self) -> Vec<sys_ws::WindowServerInfo> {
-        sys_ws::get_visible_windows_with_layer(None)
+    fn query_windows_for_spaces(&self, spaces: &[SpaceId]) -> Vec<sys_ws::WindowServerInfo> {
+        sys_ws::get_windows_for_spaces(spaces)
     }
 
     #[cfg(test)]
-    fn get_all_visible_windows(&self) -> Vec<sys_ws::WindowServerInfo> {
-        MOCK_VISIBLE_WINDOWS.with(|w| w.borrow().clone())
+    fn query_windows_for_spaces(&self, spaces: &[SpaceId]) -> Vec<sys_ws::WindowServerInfo> {
+        with_mock_system(|sys| sys.windows_for_spaces(spaces)).unwrap_or_else(|| {
+            MOCK_VISIBLE_WINDOWS.with(|w| {
+                w.borrow()
+                    .iter()
+                    .filter(|win| win.spaces.iter().any(|s| spaces.contains(s)))
+                    .cloned()
+                    .collect()
+            })
+        })
+    }
+
+    #[cfg(not(test))]
+    fn get_window(&self, wsid: WindowServerId) -> Option<sys_ws::WindowServerInfo> {
+        sys_ws::get_window(wsid)
+    }
+
+    #[cfg(test)]
+    fn get_window(&self, wsid: WindowServerId) -> Option<sys_ws::WindowServerInfo> {
+        with_mock_system(|sys| sys.window(wsid)).unwrap_or_else(|| {
+            MOCK_WINDOWS.with(|w| w.borrow().iter().find(|w| w.id == wsid).cloned())
+        })
     }
 
     fn send_reactor_event(&self, event: reactor::Event) {
@@ -440,7 +497,7 @@ impl SkylightWatcherState {
                 debug!("Window registered: {wsid:?}");
                 self.registered_windows.insert(wsid, (wid, tx));
                 if let Err(e) = self.connection.add_window(wsid) {
-                    warn!("Failed to update SkylightConnection window list: {e}");
+                    warn!("Failed to update SkylightConnection window list: {e:?}");
                 }
             }
         }
@@ -457,12 +514,50 @@ impl SkylightWatcherState {
 }
 
 #[cfg(test)]
+pub(crate) trait MockWindowServer {
+    fn screen_spaces(&self) -> Vec<Option<SpaceId>>;
+    fn windows_for_spaces(&self, spaces: &[SpaceId]) -> Vec<sys_ws::WindowServerInfo>;
+    fn window(&self, wsid: WindowServerId) -> Option<sys_ws::WindowServerInfo>;
+}
+
+#[cfg(test)]
 thread_local! {
+    static MOCK_SYSTEM: RefCell<Option<Rc<dyn MockWindowServer>>> = const { RefCell::new(None) };
     static MOCK_VISIBLE_WINDOWS: RefCell<Vec<sys_ws::WindowServerInfo>> = RefCell::new(vec![]);
+    /// Windows returned by lookups by id, whether or not they are visible.
+    static MOCK_WINDOWS: RefCell<Vec<sys_ws::WindowServerInfo>> = RefCell::new(vec![]);
+    /// The space shown on each screen.
+    static MOCK_SCREEN_SPACES: RefCell<Vec<Option<SpaceId>>> = RefCell::new(vec![]);
+}
+
+#[cfg(test)]
+fn with_mock_system<R>(f: impl FnOnce(&dyn MockWindowServer) -> R) -> Option<R> {
+    let sys = MOCK_SYSTEM.with(|s| s.borrow().clone())?;
+    Some(f(&*sys))
+}
+
+#[cfg(test)]
+pub(crate) struct MockGuard(Option<Rc<dyn MockWindowServer>>);
+
+#[cfg(test)]
+impl Drop for MockGuard {
+    fn drop(&mut self) {
+        MOCK_SYSTEM.with(|s| *s.borrow_mut() = self.0.take());
+    }
+}
+
+/// Install a live window server mock on this thread until the returned guard is dropped.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn install_mock_window_server(mock: Rc<dyn MockWindowServer>) -> MockGuard {
+    let prev = MOCK_SYSTEM.with(|s| s.borrow_mut().replace(mock));
+    MockGuard(prev)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use test_log::test;
 
@@ -474,17 +569,27 @@ mod tests {
         WindowServerId::new(id)
     }
 
-    fn make_window(id: u32, layer: i32) -> WindowServerInfo {
+    fn make_window_on_space(id: u32, layer: i32, space: SpaceId) -> WindowServerInfo {
         WindowServerInfo {
             id: wsid(id),
             pid: 1,
             layer,
             frame: CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 100.0)),
+            spaces: vec![space],
         }
     }
 
+    fn make_window(id: u32, layer: i32) -> WindowServerInfo {
+        make_window_on_space(id, layer, SpaceId::new(1))
+    }
+
     fn set_mock_windows(windows: Vec<WindowServerInfo>) {
+        MOCK_SCREEN_SPACES.with(|s| *s.borrow_mut() = vec![Some(SpaceId::new(1))]);
         MOCK_VISIBLE_WINDOWS.with(|w| *w.borrow_mut() = windows);
+    }
+
+    fn set_mock_lookup_windows(windows: Vec<WindowServerInfo>) {
+        MOCK_WINDOWS.with(|w| *w.borrow_mut() = windows);
     }
 
     struct TestHarness {
@@ -654,6 +759,38 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_screens_keep_positions_and_are_not_managed() {
+        let fullscreen = SpaceId::new(1);
+        let desktop = SpaceId::new(2);
+        set_mock_windows(vec![
+            make_window_on_space(1, LAYER_NORMAL, fullscreen),
+            make_window_on_space(2, LAYER_NORMAL, desktop),
+        ]);
+        let spaces = vec![
+            Some(ScreenSpace {
+                id: fullscreen,
+                fullscreen: true,
+            }),
+            None,
+            Some(ScreenSpace { id: desktop, fullscreen: false }),
+        ];
+        let mut h = TestHarness::new();
+        let on_screen = h.ws.get_windows_for_spaces(&spaces);
+        assert_eq!(window_ids(&on_screen), [2]);
+        assert_eq!(
+            h.ws.send_current_spaces(spaces.clone()),
+            [None, None, Some(desktop)]
+        );
+        let events = h.drain_sm();
+        let [space_manager::Event::ReactorEvent(reactor::Event::ScreenSpacesChanged(current))] =
+            events.as_slice()
+        else {
+            panic!("expected current screen spaces, got {events:?}");
+        };
+        assert_eq!(*current, spaces);
+    }
+
+    #[test]
     fn hiding_an_app_updates_the_visible_windows() {
         set_mock_windows(vec![make_window(1, LAYER_NORMAL), make_window(2, LAYER_NORMAL)]);
         let mut h = TestHarness::new();
@@ -799,10 +936,8 @@ mod tests {
     fn other_reactor_events_do_not_update_the_visible_windows() {
         set_mock_windows(vec![make_window(1, LAYER_NORMAL)]);
         let mut h = TestHarness::new();
-        h.on_event(Event::ReactorEvent(reactor::Event::ApplicationActivated(
-            1,
-            Quiet::No,
-        )));
+        h.ws.visible_windows = vec![(wsid(1), LAYER_NORMAL)];
+        h.on_event(Event::ReactorEvent(reactor::Event::ApplicationDeactivated(1)));
         let sm_events = h.drain_sm();
         let reactor_events = find_reactor_events(&sm_events);
         assert_eq!(reactor_events.len(), 1);
@@ -911,5 +1046,117 @@ mod tests {
             ),
             "{reactor_events:?}"
         );
+    }
+
+    #[test]
+    fn window_created_includes_server_info_for_offscreen_window() {
+        set_mock_windows(vec![]);
+        let mut server_info = make_window(5, LAYER_NORMAL);
+        server_info.spaces = vec![SpaceId::new(2)];
+        set_mock_lookup_windows(vec![server_info]);
+
+        let mut h = TestHarness::new();
+        let info = WindowInfo {
+            is_standard: true,
+            title: String::new().into(),
+            frame: CGRect::ZERO,
+            sys_id: Some(wsid(5)),
+            is_resizable: true,
+            ax_role: "AXWindow".into(),
+            ax_subrole: None,
+        };
+        h.on_event(Event::WindowCreated(WindowId::new(1, 1), info, MouseState::Up));
+        let sm_events = h.drain_sm();
+        let reactor_events = find_reactor_events(&sm_events);
+
+        assert!(
+            reactor_events.iter().any(|e| matches!(
+                e,
+                reactor::Event::WindowCreated(_, _, _, Some(info))
+                    if info.id == wsid(5) && info.spaces == vec![SpaceId::new(2)]
+            )),
+            "{reactor_events:?}"
+        );
+    }
+
+    #[test]
+    fn layer_change_refreshes_on_main_window_change_and_activation() {
+        let mut h = TestHarness::new();
+        set_mock_windows(vec![make_window(1, -1)]);
+        h.on_event(Event::WindowVisibilityChanged(WindowId::new(1, 1)));
+        h.drain_sm();
+
+        // Layer -1 -> 0 is detected on ApplicationMainWindowChanged.
+        set_mock_windows(vec![make_window(1, LAYER_NORMAL)]);
+        h.on_event(Event::ApplicationMainWindowChanged(
+            1,
+            Some(WindowId::new(1, 1)),
+            Quiet::No,
+        ));
+        let sm_events = h.drain_sm();
+        let reactor_events = find_reactor_events(&sm_events);
+        let updates = find_windows_on_screen_updated(&reactor_events);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].info[0].layer, LAYER_NORMAL);
+
+        // A layer change with the same window IDs is detected on ApplicationActivated.
+        set_mock_windows(vec![make_window(1, LAYER_FLOATING)]);
+        h.on_event(Event::ReactorEvent(reactor::Event::ApplicationActivated(
+            1,
+            Quiet::No,
+        )));
+        let sm_events = h.drain_sm();
+        let reactor_events = find_reactor_events(&sm_events);
+        let updates = find_windows_on_screen_updated(&reactor_events);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].info[0].layer, LAYER_FLOATING);
+    }
+
+    #[test]
+    fn space_refresh_queries_windows_for_reported_spaces() {
+        struct SwitchingMock {
+            active_space: Cell<SpaceId>,
+            windows: Vec<WindowServerInfo>,
+        }
+        impl MockWindowServer for SwitchingMock {
+            fn screen_spaces(&self) -> Vec<Option<SpaceId>> {
+                // Return space 1, then simulate macOS switching to space 2
+                // before the window query runs.
+                let space = self.active_space.replace(SpaceId::new(2));
+                vec![Some(space)]
+            }
+            fn windows_for_spaces(&self, spaces: &[SpaceId]) -> Vec<WindowServerInfo> {
+                self.windows
+                    .iter()
+                    .filter(|w| w.spaces.iter().any(|s| spaces.contains(s)))
+                    .cloned()
+                    .collect()
+            }
+            fn window(&self, wsid: WindowServerId) -> Option<WindowServerInfo> {
+                self.windows.iter().find(|w| w.id == wsid).cloned()
+            }
+        }
+
+        let mock = Rc::new(SwitchingMock {
+            active_space: Cell::new(SpaceId::new(1)),
+            windows: vec![
+                make_window_on_space(10, LAYER_NORMAL, SpaceId::new(1)),
+                make_window_on_space(20, LAYER_NORMAL, SpaceId::new(2)),
+            ],
+        });
+        let _guard = install_mock_window_server(mock);
+
+        let mut h = TestHarness::new();
+        h.on_event(Event::RequestSpaceRefresh);
+        let sm_events = h.drain_sm();
+        let [
+            space_manager::Event::ReactorEvent(reactor::Event::ScreenSpacesChanged(_)),
+            space_manager::Event::SpaceChanged(spaces, on_screen),
+        ] = sm_events.as_slice()
+        else {
+            panic!("expected SpaceChanged, got {sm_events:?}");
+        };
+        assert_eq!(*spaces, vec![Some(SpaceId::new(1))]);
+        assert_eq!(on_screen.visible, vec![wsid(10)]);
     }
 }

@@ -9,11 +9,11 @@ use std::process::Command;
 use std::ptr::NonNull;
 use std::sync::{Mutex, PoisonError};
 
-use accessibility::{AXAttribute, AXAttributeValue, AXError, AXUIElement, AXUIElementAttributes};
+use accessibility::{AXAttribute, AXAttributeValue, AXError, AXUIElement};
 pub use accessibility_sys::pid_t;
 use accessibility_sys::{
-    kAXFocusedApplicationAttribute, kAXFocusedUIElementAttribute, kAXStandardWindowSubrole,
-    kAXWindowRole,
+    kAXCloseButtonAttribute, kAXFocusedApplicationAttribute, kAXFocusedUIElementAttribute,
+    kAXStandardWindowSubrole, kAXWindowRole,
 };
 use objc2::rc::Retained;
 use objc2::{class, msg_send};
@@ -24,6 +24,7 @@ use redact::Secret;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
 
+use super::ax::{self, AXUIElementAttributes as _};
 use super::geometry::CGRectDef;
 use super::window_server::WindowServerId;
 
@@ -224,9 +225,9 @@ pub struct WindowInfo {
     pub ax_subrole: Option<String>,
 }
 
-impl TryFrom<&AXUIElement> for WindowInfo {
+impl TryFrom<&ax::AXUIElement> for WindowInfo {
     type Error = accessibility::Error;
-    fn try_from(element: &AXUIElement) -> Result<Self, accessibility::Error> {
+    fn try_from(element: &ax::AXUIElement) -> Result<Self, accessibility::Error> {
         let role = element.role()?;
         let subrole = match element.subrole() {
             Ok(s) => Some(s),
@@ -245,7 +246,7 @@ impl TryFrom<&AXUIElement> for WindowInfo {
             title: element.title().map(|t| t.to_string().into()).unwrap_or_default(),
             frame: element.frame()?,
             sys_id: WindowServerId::try_from(element).ok(),
-            is_resizable: element.is_settable(&AXAttribute::size())?,
+            is_resizable: element.is_settable(&ax::AXAttribute::size())?,
             ax_role: role.to_string(),
             ax_subrole,
         })
@@ -287,6 +288,9 @@ pub trait AXUIElementExt {
     /// system-wide element.
     fn focused_ui_element(&self) -> Result<CFRetained<AXUIElement>, accessibility::Error>;
 
+    /// The close button of a window.
+    fn close_button(&self) -> Result<CFRetained<AXUIElement>, accessibility::Error>;
+
     fn privacy_sensitive_inspect(&self) -> Inspect<'_>;
 }
 
@@ -320,6 +324,12 @@ impl AXUIElementExt for AXUIElement {
 
     fn focused_ui_element(&self) -> Result<CFRetained<AXUIElement>, accessibility::Error> {
         AXUIElement::downcast(self.attribute(&system_wide_attribute(kAXFocusedUIElementAttribute))?)
+    }
+
+    fn close_button(&self) -> Result<CFRetained<AXUIElement>, accessibility::Error> {
+        AXUIElement::downcast(self.attribute(&AXAttribute::new(&CFString::from_static_str(
+            kAXCloseButtonAttribute,
+        )))?)
     }
 
     fn privacy_sensitive_inspect(&self) -> Inspect<'_> {

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Instant;
 
 use accessibility_sys::pid_t;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -11,13 +12,15 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::{Span, debug, info};
 
 use super::{Event, Reactor, Record, Requested, TransactionId, animation};
-use crate::actor::app::{AppThreadHandle, Request, WindowId};
+use crate::actor::app::{AppThreadHandle, Request};
 use crate::actor::layout::LayoutManager;
 use crate::actor::reactor;
 use crate::config::Config;
 use crate::sys::app::{AppInfo, WindowInfo};
 use crate::sys::geometry::SameAs;
-use crate::sys::window_server::{WindowServerId, WindowServerInfo, WindowsOnScreen};
+use crate::sys::screen::{CoordinateConverter, SpaceId};
+use crate::sys::window_server::{WindowId, WindowServerId, WindowServerInfo, WindowsOnScreen};
+use crate::testing::scene::Scene;
 
 impl Reactor {
     pub fn new_for_test(layout: LayoutManager) -> Reactor {
@@ -66,6 +69,26 @@ impl Reactor {
         for event in events {
             self.handle_event(event);
         }
+    }
+
+    /// Handle an event at `now`, for a caller that keeps its own clock.
+    pub fn handle_event_at_time(&mut self, event: Event, now: Instant) {
+        self.handle_event_at(event, now);
+    }
+
+    /// Send raise requests to `tx`.
+    pub fn set_raise_manager(&mut self, tx: crate::actor::raise::Sender) {
+        self.raise_manager_tx = tx;
+    }
+
+    /// Return the window selected in the layout of `space`.
+    pub fn selected_window(&mut self, space: SpaceId) -> Option<WindowId> {
+        self.layout.selected_window(space)
+    }
+
+    /// Return the windows tiled on `space`.
+    pub fn tiled_windows(&self, space: SpaceId) -> Vec<WindowId> {
+        self.layout.tiled_windows(space)
     }
 }
 
@@ -116,6 +139,55 @@ impl Drop for Reactor {
                 println!("Persisting temp file: {:?}", persist_result);
                 panic!("replay failed: {e}");
             }
+        }
+    }
+}
+
+/// The screen that [`one_screen`] reports.
+pub const SCREEN: CGRect = CGRect {
+    origin: CGPoint { x: 0., y: 0. },
+    size: CGSize { width: 1000., height: 1000. },
+};
+
+/// Return a `ScreenParametersChanged` event for [`SCREEN`] showing `space`.
+pub fn one_screen(space: impl Into<Option<SpaceId>>) -> Event {
+    Screens::new().screen(SCREEN, space).event()
+}
+
+/// A builder for a `ScreenParametersChanged` event whose screens all have a
+/// scale factor of 2.
+#[derive(Default)]
+pub struct Screens {
+    frames: Vec<CGRect>,
+    spaces: Vec<Option<SpaceId>>,
+    on_screen: Vec<WindowServerInfo>,
+}
+
+impl Screens {
+    pub fn new() -> Screens {
+        Screens::default()
+    }
+
+    /// Add a screen showing `space`.
+    pub fn screen(mut self, frame: CGRect, space: impl Into<Option<SpaceId>>) -> Screens {
+        self.frames.push(frame);
+        self.spaces.push(space.into());
+        self
+    }
+
+    /// Set the windows the window server reports on screen, frontmost first.
+    pub fn on_screen(mut self, on_screen: Vec<WindowServerInfo>) -> Screens {
+        self.on_screen = on_screen;
+        self
+    }
+
+    pub fn event(self) -> Event {
+        Event::ScreenParametersChanged {
+            scale_factors: vec![2.0; self.frames.len()],
+            frames: self.frames,
+            spaces: self.spaces,
+            converter: CoordinateConverter::default(),
+            on_screen: WindowsOnScreen::new(self.on_screen),
         }
     }
 }
@@ -229,6 +301,7 @@ impl Apps {
                         id: info.sys_id?,
                         layer: 0,
                         frame: info.frame,
+                        spaces: vec![],
                     })
                 })
                 .collect();
@@ -250,6 +323,11 @@ impl Apps {
             visible_windows: (1..).map(|idx| WindowId::new(pid, idx)).zip(windows).collect(),
         });
         events
+    }
+
+    /// Return a [`Scene`] of `screen` with the frame of every window.
+    pub fn scene(&self, screen: CGRect) -> Scene {
+        Scene::of(screen, self.windows.iter().map(|(&wid, w)| (wid, w.frame)))
     }
 
     pub fn requests(&mut self) -> Vec<Request> {
@@ -387,6 +465,14 @@ impl Apps {
                         Requested(true),
                         None,
                     ));
+                }
+                Request::FrameWritesDone(wid, txid) => {
+                    events.push(Event::WindowSettled(wid, txid));
+                }
+                Request::CloseWindow(wid) => {
+                    if self.windows.remove(&wid).is_some() {
+                        events.push(Event::WindowDestroyed(wid));
+                    }
                 }
                 Request::Raise(..) => todo!(),
                 Request::WindowDestroyed(..) => todo!(),

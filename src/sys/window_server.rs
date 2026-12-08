@@ -3,29 +3,31 @@
 
 use std::ffi::{c_int, c_void};
 use std::marker::PhantomData;
-use std::ptr;
+use std::num::NonZeroU32;
+use std::ptr::{self, NonNull};
 
 use accessibility::AXUIElement;
 use accessibility_sys::pid_t;
-use core_graphics::base::CGError;
 use objc2_app_kit::NSWindow;
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFIndex, CFNumber, CFRetained, CFString, CFType, CGPoint,
     CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGRectMakeWithDictionaryRepresentation, CGWindowID, CGWindowListCopyWindowInfo,
+    CGError, CGRectMakeWithDictionaryRepresentation, CGWindowID, CGWindowListCopyWindowInfo,
     CGWindowListCreateDescriptionFromArray, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
     kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
 };
 use objc2_foundation::MainThreadMarker;
 use serde::{Deserialize, Serialize};
-use sorted_vec::SortedVec;
+use sorted_vec::SortedSet;
 use static_assertions::assert_not_impl_any;
 use tracing::warn;
 
 use super::geometry::CGRectDef;
-use super::screen::CoordinateConverter;
+use super::screen::{self, CoordinateConverter, SpaceId};
+use crate::collections::HashMap;
+use crate::collections::hash_map::Entry;
 use crate::sys::app::ProcessSerialNumber;
 
 /// The window ID used by the window server.
@@ -51,6 +53,58 @@ impl WindowServerId {
             None
         } else {
             Some(WindowServerId(id))
+        }
+    }
+}
+
+/// An identifier representing a window.
+///
+/// This identifier is only valid for the lifetime of the process that owns it.
+/// It is not stable across restarts of the window manager.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub struct WindowId {
+    pub pid: pid_t,
+    idx: NonZeroU32,
+}
+
+const MANUAL_INDEX_MASK: u32 = 0x8000_0000;
+
+impl WindowId {
+    #[cfg(test)]
+    pub(crate) fn new(pid: pid_t, idx: u32) -> WindowId {
+        Self::with_manual_index(pid, idx)
+    }
+
+    /// Return the index this id was made with, without its manual index flag.
+    #[cfg(test)]
+    pub(crate) fn manual_index(&self) -> u32 {
+        self.idx.get() & !MANUAL_INDEX_MASK
+    }
+
+    /// Makes an id for a window that has no window server id, using an index
+    /// assigned by the app actor.
+    pub(crate) fn with_manual_index(pid: pid_t, idx: u32) -> WindowId {
+        assert!(idx & MANUAL_INDEX_MASK == 0, "Window index out of range");
+        WindowId {
+            pid,
+            idx: NonZeroU32::new(MANUAL_INDEX_MASK | idx).unwrap(),
+        }
+    }
+
+    /// Returns `None` if the window server id is 0 (kCGNullWindowID).
+    pub fn with_wsid(pid: pid_t, wsid: WindowServerId) -> Option<Self> {
+        assert!(wsid.0 & MANUAL_INDEX_MASK == 0, "WindowServerId out of range");
+        Some(WindowId {
+            pid,
+            idx: NonZeroU32::new(wsid.0)?,
+        })
+    }
+
+    pub fn wsid(&self) -> Option<WindowServerId> {
+        if self.idx.get() & MANUAL_INDEX_MASK != 0 {
+            None
+        } else {
+            Some(WindowServerId(self.idx.get()))
         }
     }
 }
@@ -85,6 +139,8 @@ pub struct WindowServerInfo {
     pub layer: i32,
     #[serde(with = "CGRectDef")]
     pub frame: CGRect,
+    #[serde(default)]
+    pub spaces: Vec<SpaceId>,
 }
 
 /// A snapshot of windows currently visible on screen from the window server.
@@ -142,12 +198,20 @@ fn make_info(
     win: CFRetained<CFDictionary<CFString, CFType>>,
     layer_filter: Option<i32>,
 ) -> Option<WindowServerInfo> {
-    let layer = get_num(&win, unsafe { kCGWindowLayer })?.try_into().ok()?;
+    parse_info(&win, layer_filter, screen::window_spaces)
+}
+
+fn parse_info(
+    win: &CFDictionary<CFString, CFType>,
+    layer_filter: Option<i32>,
+    spaces: impl FnOnce(WindowServerId) -> Vec<SpaceId>,
+) -> Option<WindowServerInfo> {
+    let layer = get_num(win, unsafe { kCGWindowLayer })?.try_into().ok()?;
     if !(layer_filter.is_none() || layer_filter == Some(layer)) {
         return None;
     }
-    let id = get_num(&win, unsafe { kCGWindowNumber })?;
-    let pid = get_num(&win, unsafe { kCGWindowOwnerPID })?;
+    let id = get_num(win, unsafe { kCGWindowNumber })?;
+    let pid = get_num(win, unsafe { kCGWindowOwnerPID })?;
     let frame_dict: CFRetained<CFDictionary> =
         win.get(unsafe { kCGWindowBounds })?.downcast().ok()?;
     let mut frame = CGRect {
@@ -158,12 +222,89 @@ fn make_info(
     if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(&frame_dict), &mut frame) } {
         return None;
     }
+    let id = WindowServerId(id.try_into().ok()?);
     Some(WindowServerInfo {
-        id: WindowServerId(id.try_into().ok()?),
+        id,
         pid: pid.try_into().ok()?,
         layer,
         frame,
+        spaces: spaces(id),
     })
+}
+
+/// Returns visible windows on any of `spaces`, in front-to-back order per space.
+///
+/// Queries each space via `SLSCopyWindowsWithOptionsAndTags` (including sticky
+/// windows shown on all spaces, excluding minimized, hidden, and ordered-out
+/// windows) and populates each window's `spaces` from the spaces that returned
+/// it.
+///
+/// Note: This relies on private APIs and might break.
+pub fn get_windows_for_spaces(spaces: &[SpaceId]) -> Vec<WindowServerInfo> {
+    let (ordered_ids, mut spaces_by_window) =
+        collect_window_ids_for_spaces(spaces, window_ids_for_space);
+    if ordered_ids.is_empty() {
+        return Vec::new();
+    }
+    get_windows_inner(&ordered_ids)
+        .iter()
+        .filter_map(|win| {
+            parse_info(&win, None, |id| spaces_by_window.remove(&id).unwrap_or_default())
+        })
+        .collect()
+}
+
+fn collect_window_ids_for_spaces(
+    spaces: &[SpaceId],
+    mut query_space: impl FnMut(SpaceId) -> Vec<WindowServerId>,
+) -> (Vec<WindowServerId>, HashMap<WindowServerId, Vec<SpaceId>>) {
+    let mut seen_spaces = Vec::with_capacity(spaces.len());
+    let mut ordered_ids = Vec::new();
+    let mut spaces_by_window: HashMap<WindowServerId, Vec<SpaceId>> = HashMap::default();
+    for &space in spaces {
+        if seen_spaces.contains(&space) {
+            continue;
+        }
+        seen_spaces.push(space);
+        for wsid in query_space(space) {
+            match spaces_by_window.entry(wsid) {
+                Entry::Occupied(mut entry) => entry.get_mut().push(space),
+                Entry::Vacant(entry) => {
+                    entry.insert(vec![space]);
+                    ordered_ids.push(wsid);
+                }
+            }
+        }
+    }
+    (ordered_ids, spaces_by_window)
+}
+
+fn window_ids_for_space(space: SpaceId) -> Vec<WindowServerId> {
+    // 0x2 includes sticky (all-spaces) windows while excluding minimized,
+    // hidden, and ordered-out windows.
+    const INCLUDE_STICKY: u32 = 0x2;
+    let spaces = CFArray::from_retained_objects(&[CFNumber::new_i64(space.as_u64() as i64)]);
+    let mut set_tags: u64 = 0;
+    let mut clear_tags: u64 = 0;
+    let Some(raw) = (unsafe {
+        SLSCopyWindowsWithOptionsAndTags(
+            SLSMainConnectionID(),
+            0,
+            spaces.as_opaque(),
+            INCLUDE_STICKY,
+            &mut set_tags,
+            &mut clear_tags,
+        )
+    }) else {
+        return Vec::new();
+    };
+    // SAFETY: SLSCopyWindowsWithOptionsAndTags returns an owned (+1) array of
+    // CFNumber window IDs.
+    let ids: CFRetained<CFArray<CFNumber>> =
+        unsafe { CFRetained::cast_unchecked(CFRetained::from_raw(raw)) };
+    ids.iter()
+        .filter_map(|id| u32::try_from(id.as_i64()?).ok().map(WindowServerId))
+        .collect()
 }
 
 pub fn get_windows(ids: &[WindowServerId]) -> Vec<WindowServerInfo> {
@@ -180,14 +321,16 @@ pub fn get_window(id: WindowServerId) -> Option<WindowServerInfo> {
 fn get_windows_inner(
     ids: &[WindowServerId],
 ) -> CFRetained<CFArray<CFDictionary<CFString, CFType>>> {
-    // SAFETY: `ids` outlives this call, and `CGWindowListCreateDescriptionFromArray`
-    // reads it as an array of raw (non-retained) `CGWindowID` values, matching how
-    // the array is constructed here (no retain/release callbacks).
+    // `CGWindowListCreateDescriptionFromArray` reads the array as raw
+    // (non-retained) pointer-sized `CGWindowID` values.
+    let raw_ids: Vec<*const c_void> = ids.iter().map(|id| id.0 as usize as *const c_void).collect();
+    // SAFETY: `raw_ids` outlives `CFArray::new` (which copies the pointers),
+    // and null callbacks match the non-retained integer values.
     let array = unsafe {
         CFArray::new(
             None,
-            ids.as_ptr() as *mut *const c_void,
-            ids.len() as CFIndex,
+            raw_ids.as_ptr().cast_mut(),
+            raw_ids.len() as CFIndex,
             ptr::null(),
         )
     }
@@ -226,7 +369,7 @@ unsafe extern "C" {
 pub fn get_front_process_pid() -> Option<pid_t> {
     let mut psn = ProcessSerialNumber::default();
     // SAFETY: The out parameter is a valid pointer.
-    if unsafe { _SLPSGetFrontProcess(&mut psn) } != 0 {
+    if unsafe { _SLPSGetFrontProcess(&mut psn) } != CGError::Success {
         return None;
     }
     psn.pid().ok()
@@ -243,7 +386,7 @@ pub fn get_key_focus_pid() -> Option<pid_t> {
     let mut psn = ProcessSerialNumber::default();
     let mut is_front = 0;
     // SAFETY: Both out parameters are valid pointers.
-    if unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut is_front) } != 0 {
+    if unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut is_front) } != CGError::Success {
         return None;
     }
     psn.pid().ok()
@@ -266,7 +409,13 @@ pub fn make_key_window(pid: pid_t, wsid: WindowServerId) -> Result<(), ()> {
     event2[0x08] = 0x02;
 
     let psn = ProcessSerialNumber::for_pid(pid)?;
-    let check = |err| if err == 0 { Ok(()) } else { Err(()) };
+    let check = |err| {
+        if err == CGError::Success {
+            Ok(())
+        } else {
+            Err(())
+        }
+    };
     unsafe {
         check(_SLPSSetFrontProcessWithOptions(&psn, wsid.0, kCPSUserGenerated))?;
         check(SLPSPostEventRecordTo(&psn, event1.as_ptr()))?;
@@ -294,8 +443,17 @@ unsafe extern "C" {
     /// front process.
     fn SLPSGetKeyFocusProcess(psn: *mut ProcessSerialNumber, is_front: *mut u8) -> CGError;
 
-    // safe fn SLSMainConnectionID() -> SLSConnectionID;
+    safe fn SLSMainConnectionID() -> SLSConnectionID;
     safe fn SLSDefaultConnectionForThread() -> SLSConnectionID;
+
+    fn SLSCopyWindowsWithOptionsAndTags(
+        cid: SLSConnectionID,
+        owner: u32,
+        spaces: &CFArray,
+        options: u32,
+        set_tags: *mut u64,
+        clear_tags: *mut u64,
+    ) -> Option<NonNull<CFArray>>;
 
     safe fn SLSRegisterConnectionNotifyProc(
         cid: SLSConnectionID,
@@ -342,7 +500,7 @@ type SkylightNotifierCallback = extern "C-unwind" fn(
 /// events. This uses private APIs.
 pub struct SkylightConnection {
     cid: SLSConnectionID,
-    window_list: SortedVec<WindowServerId>,
+    window_list: SortedSet<WindowServerId>,
     _phantom: PhantomData<*mut ()>,
 }
 assert_not_impl_any!(SkylightConnection: Send, Sync);
@@ -351,13 +509,16 @@ impl SkylightConnection {
     pub fn new(_mtm: MainThreadMarker) -> Self {
         Self {
             cid: SLSDefaultConnectionForThread(),
-            window_list: SortedVec::new(),
+            window_list: SortedSet::new(),
             _phantom: PhantomData,
         }
     }
 
     pub fn add_window(&mut self, wsid: WindowServerId) -> Result<(), CGError> {
-        self.window_list.insert(wsid);
+        // Apps can hand out a new accessibility element for a window that is
+        // already registered. SkyLight rejects lists of more than 1024
+        // windows, so keep each window in the list once.
+        self.window_list.find_or_insert(wsid);
         self.update_windows()
     }
 
@@ -399,7 +560,11 @@ pub struct SkylightNotifier {
 }
 
 fn check(err: CGError) -> Result<(), CGError> {
-    if err == 0 { Ok(()) } else { Err(err) }
+    if err == CGError::Success {
+        Ok(())
+    } else {
+        Err(err)
+    }
 }
 
 /// Reads the payload of a window server notification.
@@ -466,9 +631,9 @@ impl Drop for SkylightNotifier {
             self.internal_callback,
             self.event,
             self.callback.cast(),
-        ) && e != 0
+        ) && e != CGError::Success
         {
-            warn!("Failed to release SLS connection {cid}: {e}", cid = self.cid);
+            warn!("Failed to release SLS connection {cid}: {e:?}", cid = self.cid);
             return; // so we don't free data referred to by the callback
         }
         // SAFETY: destruct<F> takes a pointer to F.
@@ -536,9 +701,9 @@ impl Drop for GlobalNotifier {
     fn drop(&mut self) {
         #[allow(irrefutable_let_patterns)]
         if let e = SLSRemoveNotifyProc(self.internal_callback, self.event, self.callback.cast())
-            && e != 0
+            && e != CGError::Success
         {
-            warn!("Failed to remove notify proc for event {}: {e}", self.event);
+            warn!("Failed to remove notify proc for event {}: {e:?}", self.event);
             return; // so we don't free data referred to by the callback
         }
         // SAFETY: destruct<F> takes a pointer to F.
@@ -587,5 +752,34 @@ mod tests {
     fn window_server_id_from_raw_rejects_null_window_id() {
         assert_eq!(WindowServerId::from_raw(kCGNullWindowID), None);
         assert_eq!(WindowServerId::from_raw(42), Some(WindowServerId(42)));
+    }
+
+    #[test]
+    fn collect_window_ids_deduplicates_sticky_windows_and_preserves_order() {
+        let s1 = SpaceId::new(1);
+        let s2 = SpaceId::new(2);
+        let w = WindowServerId::new;
+
+        let (ordered, spaces) = collect_window_ids_for_spaces(&[s1, s2, s1], |space| match space {
+            s if s == s1 => vec![w(10), w(20), w(30)],
+            s if s == s2 => vec![w(40), w(20), w(50)],
+            _ => vec![],
+        });
+
+        assert_eq!(ordered, vec![w(10), w(20), w(30), w(40), w(50)]);
+        assert_eq!(spaces[&w(10)], vec![s1]);
+        assert_eq!(spaces[&w(20)], vec![s1, s2]);
+        assert_eq!(spaces[&w(30)], vec![s1]);
+        assert_eq!(spaces[&w(40)], vec![s2]);
+        assert_eq!(spaces[&w(50)], vec![s2]);
+    }
+
+    #[test]
+    fn collect_window_ids_empty_spaces() {
+        let (ordered, spaces) = collect_window_ids_for_spaces(&[], |_| {
+            panic!("should not query when spaces is empty");
+        });
+        assert!(ordered.is_empty());
+        assert!(spaces.is_empty());
     }
 }

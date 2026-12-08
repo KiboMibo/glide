@@ -24,6 +24,8 @@ We believe *perfection is a process* and do not strive to get everything perfect
 
 We prefer code changes that are tested, and may ask for tests before merging. Tests should be manually verified to fail before the behavior change and succeed after. At some layers of the stack (e.g. the system level, app actor, and UI) this is not currently feasible, and we substitute with manual verification and sharing logs or screen captures instead.
 
+Tests must be deterministic. Avoid sleeping, polling until a deadline, or anything else that depends on timing, since those tests flake on slow or busy machines. Instead, give the test a way to wait for the work to finish (for example, by joining a background thread), or pass time in as a parameter.
+
 ## Product values and architecture
 
 * **Reliability.** This is the most important. The entire architecture is built around creating order from chaos. We don't introduce new sources of determinism, like timers, whenever possible.
@@ -34,6 +36,15 @@ This combination leads to some architectural principles:
 * **Incrementalism.** This is especially apparent in the reactor. Don't try to force a global view when that doesn't mesh with how the OS environment works. Adapt to new information as it becomes available. Generally this looks like avoiding big initialization and discovery steps before doing anything.
 
 This list is a work in progress, and we don't always live up to these values today. But understanding the philosophy can help you understand architectural decisions and how the codebase is meant to evolve.
+
+## Release notes
+
+For user-facing changes, include a short description in your PR of what changes
+for users and how to use the feature. This description is input to the release-note
+automation, not the final release note; related changes may be combined and the
+wording edited. See the [release-note guidelines](docs/release-notes.md). You can
+also suggest wording or corrections on the open release PR; the maintainer reviews
+the notes before release.
 
 ## Development process
 
@@ -56,6 +67,38 @@ cargo run
 The first time you do this, you may have to follow instructions to enable
 Accessibility permissions. Instead of enabling them for Glide, enable them for
 whatever application your terminal is running in.
+
+### Layout assertions and snapshots
+
+Tests that check where windows end up can state how the windows relate instead of spelling out pixel frames. A `Scene` (in `src/testing/scene.rs`) is a screen plus labelled windows:
+
+```rust
+scene.assert("a1").left_of("a2").same_size_as("a2");
+scene.assert("b1").wider_than("b2", 20.0);
+```
+
+A failed assertion prints a drawing of the scene along with each window's frame. Use exact frames only when the pixels themselves are what the test is about.
+
+A test can also compare the drawing against a snapshot written inline with [expect-test]:
+
+```rust
+expect![[r#"
+    ┌───────────┬───────────┐
+    │ a1        │ a2        │
+    └───────────┴───────────┘
+"#]]
+.assert_eq(&scene.draw());
+```
+
+Don't draw these by hand. Write `expect![[""]]`, then have the test fill it in:
+
+```
+UPDATE_EXPECT=1 cargo test name_of_the_test
+```
+
+The same command rewrites snapshots after an intended change. Read the diff before committing it, since updating accepts whatever the code produces. Each `expect!` can back only one `assert_eq`.
+
+[expect-test]: https://docs.rs/expect-test
 
 ### Logging
 
@@ -86,6 +129,10 @@ run it with the `--restore` flag:
 ```
 cargo run --release -- --restore
 ```
+
+Glide also saves its state as it changes. To keep a development build from
+overwriting your saved state, pass `--no-save` (implied by `--one`). It still
+restores your saved state unless you also pass `--no-restore`.
 
 ### Building an app bundle
 

@@ -6,12 +6,10 @@ use std::mem::replace;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
-use core_graphics::event::{
-    CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-    CGEventType, CallbackResult, EventField,
-};
 use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapPlacement, CGEventType,
+};
 use objc2_foundation::{MainThreadMarker, NSInteger};
 use tracing::{debug, error, warn};
 
@@ -19,7 +17,8 @@ use super::reactor::{self, Event, ScrollModifiers};
 use crate::config::Config;
 use crate::model::scroll_viewport::ScrollPhase;
 use crate::sys::event;
-use crate::sys::geometry::{CGRectExt, ToICrate};
+use crate::sys::event_tap::EventTap;
+use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::CoordinateConverter;
 use crate::sys::window_server::{self, WindowServerId, get_window};
 use crate::{actor, trace_call};
@@ -33,6 +32,7 @@ pub enum Request {
     EnforceHidden,
     ScreenParametersChanged(Vec<CGRect>, CoordinateConverter),
     ConfigUpdated(Arc<Config>),
+    RecheckHover,
 }
 
 pub struct Mouse {
@@ -68,7 +68,7 @@ impl Mouse {
         let mut requests_rx = self.requests_rx.take().unwrap();
         let this = Rc::new(self);
 
-        let events = vec![
+        let events = [
             // Any event we want the mouse to be shown for, plus scroll events.
             CGEventType::LeftMouseDown,
             CGEventType::LeftMouseUp,
@@ -80,26 +80,14 @@ impl Mouse {
             CGEventType::ScrollWheel,
         ];
         let this_ = Rc::clone(&this);
-        let current = CFRunLoop::get_current();
         let mtm = MainThreadMarker::new().unwrap();
-        // SAFETY: tap is dropped before all captures, and the tap is installed
-        // on the current thread.
-        let tap = unsafe {
-            CGEventTap::new_unchecked(
-                CGEventTapLocation::Session,
-                CGEventTapPlacement::HeadInsertEventTap,
-                CGEventTapOptions::ListenOnly,
-                events,
-                move |_, event_type, event| {
-                    this_.on_event(event_type, event, mtm);
-                    CallbackResult::Keep
-                },
-            )
-        }
+        let tap = EventTap::new(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            &events,
+            move |event_type, event| this_.on_event(event_type, event, mtm),
+        )
         .expect("Could not create event tap");
-
-        let loop_source = tap.mach_port().create_runloop_source(0).unwrap();
-        current.add_source(&loop_source, unsafe { kCFRunLoopCommonModes });
 
         // Callbacks will be dispatched by the run loop, which we assume is
         // running by the time this function is awaited.
@@ -108,7 +96,7 @@ impl Mouse {
         this.apply_config();
 
         while let Some((_span, request)) = requests_rx.recv().await {
-            this.on_request(request);
+            this.on_request(request, mtm);
         }
     }
 
@@ -123,7 +111,7 @@ impl Mouse {
         }
     }
 
-    fn on_request(self: &Rc<Self>, request: Request) {
+    fn on_request(self: &Rc<Self>, request: Request, mtm: MainThreadMarker) {
         let mut state = self.state.borrow_mut();
         let config = self.config.borrow();
         match request {
@@ -153,6 +141,21 @@ impl Mouse {
                 *self.config.borrow_mut() = new_config;
                 self.apply_config();
             }
+            Request::RecheckHover => {
+                if config.settings.focus_follows_mouse
+                    && let Some(loc) = event::get_mouse_pos(state.converter)
+                {
+                    state.above_window = None;
+                    self.focus_window_under(&mut state, loc, mtm);
+                }
+            }
+        }
+    }
+
+    fn focus_window_under(&self, state: &mut State, loc: CGPoint, mtm: MainThreadMarker) {
+        if let Some(wsid) = state.track_mouse_move(loc, mtm) {
+            let key_focus_pid = window_server::get_key_focus_pid();
+            self.events_tx.send(Event::MouseMovedOverWindow(wsid, key_focus_pid));
         }
     }
 
@@ -165,54 +168,58 @@ impl Mouse {
         }
         match event_type {
             CGEventType::LeftMouseDown => {
-                let loc = event.location();
-                self.events_tx.send(Event::LeftMouseDown(loc.to_icrate()));
+                let loc = CGEvent::location(Some(event));
+                self.events_tx.send(Event::LeftMouseDown(loc));
             }
             CGEventType::LeftMouseUp => {
                 self.events_tx.send(Event::MouseUp);
             }
             CGEventType::LeftMouseDragged => {
-                let loc = event.location();
-                self.events_tx.send(Event::LeftMouseDragged(loc.to_icrate()));
+                let loc = CGEvent::location(Some(event));
+                self.events_tx.send(Event::LeftMouseDragged(loc));
             }
             CGEventType::MouseMoved if self.config.borrow().settings.focus_follows_mouse => {
-                let loc = event.location();
+                let loc = CGEvent::location(Some(event));
                 #[cfg(false)]
                 tracing::trace!("Mouse moved {loc:?}");
-                if let Some(wsid) = state.track_mouse_move(loc.to_icrate(), mtm) {
-                    let key_focus_pid = window_server::get_key_focus_pid();
-                    self.events_tx.send(Event::MouseMovedOverWindow(wsid, key_focus_pid));
-                }
+                self.focus_window_under(&mut state, loc, mtm);
             }
             CGEventType::ScrollWheel => {
-                let continuous = event
-                    .get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS)
-                    != 0;
+                let continuous = CGEvent::integer_value_field(
+                    Some(event),
+                    CGEventField::ScrollWheelEventIsContinuous,
+                ) != 0;
                 let (axis_1, axis_2) = if continuous {
                     (
-                        EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
-                        EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
+                        CGEventField::ScrollWheelEventPointDeltaAxis1,
+                        CGEventField::ScrollWheelEventPointDeltaAxis2,
                     )
                 } else {
                     (
-                        EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
-                        EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
+                        CGEventField::ScrollWheelEventDeltaAxis1,
+                        CGEventField::ScrollWheelEventDeltaAxis2,
                     )
                 };
-                let delta_y = event.get_integer_value_field(axis_1) as f64;
-                let delta_x = event.get_integer_value_field(axis_2) as f64;
+                let delta_y = CGEvent::integer_value_field(Some(event), axis_1) as f64;
+                let delta_x = CGEvent::integer_value_field(Some(event), axis_2) as f64;
                 let phase = scroll_phase(
-                    event.get_integer_value_field(SCROLL_WHEEL_EVENT_SCROLL_PHASE),
-                    event.get_integer_value_field(SCROLL_WHEEL_EVENT_MOMENTUM_PHASE),
+                    CGEvent::integer_value_field(
+                        Some(event),
+                        CGEventField::ScrollWheelEventScrollPhase,
+                    ),
+                    CGEvent::integer_value_field(
+                        Some(event),
+                        CGEventField::ScrollWheelEventMomentumPhase,
+                    ),
                 );
 
                 if delta_x != 0.0 || delta_y != 0.0 || phase != ScrollPhase::None {
-                    let flags = event.get_flags();
+                    let flags = CGEvent::flags(Some(event));
                     let modifiers = ScrollModifiers {
-                        alt: flags.contains(CGEventFlags::CGEventFlagAlternate),
-                        ctrl: flags.contains(CGEventFlags::CGEventFlagControl),
-                        cmd: flags.contains(CGEventFlags::CGEventFlagCommand),
-                        shift: flags.contains(CGEventFlags::CGEventFlagShift),
+                        alt: flags.contains(CGEventFlags::MaskAlternate),
+                        ctrl: flags.contains(CGEventFlags::MaskControl),
+                        cmd: flags.contains(CGEventFlags::MaskCommand),
+                        shift: flags.contains(CGEventFlags::MaskShift),
                     };
                     self.events_tx.send(Event::ScrollWheel {
                         delta_x,
@@ -228,11 +235,6 @@ impl Mouse {
         }
     }
 }
-
-// kCGScrollWheelEventScrollPhase and kCGScrollWheelEventMomentumPhase from
-// CGEventTypes.h; core-graphics 0.25 does not define them.
-const SCROLL_WHEEL_EVENT_SCROLL_PHASE: u32 = 99;
-const SCROLL_WHEEL_EVENT_MOMENTUM_PHASE: u32 = 123;
 
 /// Maps the CGScrollPhase and CGMomentumScrollPhase field values of a scroll
 /// event.

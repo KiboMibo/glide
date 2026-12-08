@@ -11,11 +11,13 @@ use bitflags::bitflags;
 use objc2::rc::Retained;
 use objc2::{ClassType, msg_send};
 use objc2_app_kit::NSScreen;
-use objc2_core_foundation::{CFArray, CFRetained, CFString, CGPoint, CGRect};
+use objc2_core_foundation::{CFArray, CFNumber, CFRetained, CFString, CGPoint, CGRect};
 use objc2_core_graphics::{CGDisplayBounds, CGError, CGGetActiveDisplayList};
 use objc2_foundation::{MainThreadMarker, NSArray, NSDictionary, NSNumber, ns_string};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
+
+use crate::sys::window_server::WindowServerId;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
@@ -27,8 +29,11 @@ impl SpaceId {
         NonZeroU64::new(id).map(SpaceId)
     }
 
-    /// The raw id SkyLight uses for the space.
-    pub fn get(self) -> u64 {
+    pub fn from_non_zero(id: NonZeroU64) -> SpaceId {
+        SpaceId(id)
+    }
+
+    pub fn as_u64(self) -> u64 {
         self.0.get()
     }
 }
@@ -46,14 +51,6 @@ pub struct ScreenSpace {
     pub id: SpaceId,
     /// Whether the space holds a fullscreen window.
     pub fullscreen: bool,
-}
-
-/// Whether the space holds a fullscreen window. False if the space does not
-/// exist.
-pub fn space_is_fullscreen(space: SpaceId) -> bool {
-    const FULLSCREEN_SPACE: c_int = 4;
-    // SAFETY: The call takes plain values and returns an int.
-    unsafe { SLSSpaceGetType(CGSMainConnectionID(), space.get()) == FULLSCREEN_SPACE }
 }
 
 /// Calculates the screen and space configuration.
@@ -164,7 +161,7 @@ impl<S: System> ScreenCache<S> {
             .map(|space| {
                 space.map(|id| ScreenSpace {
                     id,
-                    fullscreen: space_is_fullscreen(id),
+                    fullscreen: is_native_fullscreen_space(id),
                 })
             })
             .collect()
@@ -389,6 +386,12 @@ pub fn desktop_spaces() -> Vec<SpaceId> {
     desktops
 }
 
+/// Returns whether `space` is a native fullscreen space.
+pub fn is_native_fullscreen_space(space: SpaceId) -> bool {
+    const FULLSCREEN: c_int = 4;
+    unsafe { CGSSpaceGetType(CGSMainConnectionID(), space.0.get()) == FULLSCREEN }
+}
+
 /// Utilities for querying the current system configuration. For diagnostic purposes only.
 #[allow(dead_code)]
 pub mod diagnostic {
@@ -425,6 +428,31 @@ pub mod diagnostic {
     }
 }
 
+/// Returns the spaces `window` is in, or none if the window server doesn't
+/// say. A window shown on all spaces is in more than one.
+///
+/// Note: This relies on private APIs and might break.
+pub fn window_spaces(window: WindowServerId) -> Vec<SpaceId> {
+    let windows = CFArray::from_retained_objects(&[CFNumber::new_i32(window.as_u32() as i32)]);
+    let Some(spaces) = (unsafe {
+        CGSCopySpacesForWindows(
+            CGSMainConnectionID(),
+            CGSSpaceMask::ALL_SPACES,
+            windows.as_opaque(),
+        )
+    }) else {
+        return Vec::new();
+    };
+    // SAFETY: the call returns an owned (+1) array of space id numbers.
+    let spaces: CFRetained<CFArray<CFNumber>> =
+        unsafe { CFRetained::cast_unchecked(CFRetained::from_raw(spaces)) };
+    spaces
+        .iter()
+        .flat_map(|id| NonZeroU64::new(id.as_i64()? as u64))
+        .map(SpaceId)
+        .collect()
+}
+
 // Based on https://github.com/asmagill/hs._asm.undocumented.spaces/blob/master/CGSSpace.h.
 // Also see https://github.com/koekeishiya/yabai/blob/d55a647913ab72d8d8b348bee2d3e59e52ce4a5d/src/misc/extern.h.
 
@@ -436,12 +464,13 @@ unsafe extern "C" {
     fn CGSCopyManagedDisplays(cid: c_int) -> Option<NonNull<CFArray>>;
     fn CGSCopyManagedDisplaySpaces(cid: c_int) -> *mut NSArray;
     fn CGSManagedDisplayGetCurrentSpace(cid: c_int, uuid: &CFString) -> u64;
+    fn CGSSpaceGetType(cid: c_int, sid: u64) -> c_int;
     fn CGSCopyBestManagedDisplayForRect(cid: c_int, rect: CGRect) -> Option<NonNull<CFString>>;
-}
-
-#[link(name = "SkyLight", kind = "framework")]
-unsafe extern "C" {
-    fn SLSSpaceGetType(cid: c_int, sid: u64) -> c_int;
+    fn CGSCopySpacesForWindows(
+        cid: c_int,
+        mask: CGSSpaceMask,
+        windows: &CFArray,
+    ) -> Option<NonNull<CFArray>>;
 }
 
 bitflags! {
@@ -476,7 +505,7 @@ mod test {
 
     use super::{
         CGError, CGScreenInfo, NSScreenInfo, ScreenCache, ScreenId, SpaceId, System, diagnostic,
-        space_is_fullscreen,
+        is_native_fullscreen_space,
     };
 
     struct Stub {
@@ -538,8 +567,8 @@ mod test {
     fn space_type_can_be_read() {
         // Only checks that the call links and does not crash; the type of the
         // current space depends on the machine.
-        _ = space_is_fullscreen(diagnostic::cur_space());
-        assert!(!space_is_fullscreen(SpaceId::new(u64::MAX)));
+        _ = is_native_fullscreen_space(diagnostic::cur_space());
+        assert!(!is_native_fullscreen_space(SpaceId::new(u64::MAX)));
     }
 
     #[test]

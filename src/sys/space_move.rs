@@ -51,8 +51,7 @@ pub fn move_window_to_space(wsid: WindowServerId, space: SpaceId) -> Result<(), 
         let windows = NSArray::from_retained_slice(&[NSNumber::new_u32(wsid.0)]);
         // SAFETY: verify_move_operation checked the selectors and their signatures.
         unsafe {
-            let op: Option<Retained<AnyObject>> =
-                msg_send![msg_send![cls, alloc], initWithWindows: &*windows, spaceID: space.get()];
+            let op: Option<Retained<AnyObject>> = msg_send![msg_send![cls, alloc], initWithWindows: &*windows, spaceID: space.as_u64()];
             let op = op.ok_or(SpaceMoveError::Unsupported)?;
             let () = msg_send![&*op, performWithWMBridgeDelegate];
         }
@@ -104,7 +103,7 @@ mod tests {
 
     #[test]
     fn space_id_round_trips() {
-        assert_eq!(space_id_from_raw(430).unwrap().get(), 430);
+        assert_eq!(space_id_from_raw(430).unwrap().as_u64(), 430);
         assert_eq!(space_id_from_raw(430), Some(SpaceId::new(430)));
         assert_eq!(space_id_from_raw(0), None);
     }
@@ -113,7 +112,7 @@ mod tests {
     fn space_id_conversion_preserves_extreme_values() {
         for raw in [1, 2, u32::MAX as u64, u32::MAX as u64 + 1, u64::MAX] {
             let space = space_id_from_raw(raw).unwrap();
-            assert_eq!(space.get(), raw);
+            assert_eq!(space.as_u64(), raw);
             assert_eq!(space, SpaceId::new(raw));
         }
     }

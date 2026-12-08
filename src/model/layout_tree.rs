@@ -8,12 +8,13 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::selection::Selection;
-use super::size::{ContainerKind, Direction, Size};
+use super::size::{ContainerKind, Direction, Orientation, Size};
 use super::tree::{self, Tree};
 use super::window::Window;
-use crate::actor::app::{WindowId, pid_t};
 use crate::config::Config;
 use crate::model::tree::{NodeId, NodeMap, OwnedNode};
+use crate::sys::app::pid_t;
+use crate::sys::window_server::WindowId;
 
 /// The layout tree.
 ///
@@ -27,12 +28,39 @@ pub enum LayoutKind {
     Scroll,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[serde(from = "SavedLayoutTree")]
 pub struct LayoutTree {
+    tree: Tree<Components>,
+}
+
+/// The serialized form of [`LayoutTree`], which stores the layouts next to the
+/// tree.
+#[derive(Deserialize)]
+struct SavedLayoutTree {
     tree: Tree<Components>,
     layout_roots: slotmap::SlotMap<LayoutId, OwnedNode>,
     #[serde(default)]
     layout_kinds: slotmap::SecondaryMap<LayoutId, LayoutKind>,
+}
+
+impl From<SavedLayoutTree> for LayoutTree {
+    fn from(mut saved: SavedLayoutTree) -> Self {
+        saved.tree.data.layout_roots = saved.layout_roots;
+        saved.tree.data.layout_kinds = saved.layout_kinds;
+        LayoutTree { tree: saved.tree }
+    }
+}
+
+impl Serialize for LayoutTree {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("LayoutTree", 3)?;
+        state.serialize_field("tree", &self.tree)?;
+        state.serialize_field("layout_roots", &self.tree.data.layout_roots)?;
+        state.serialize_field("layout_kinds", &self.tree.data.layout_kinds)?;
+        state.end()
+    }
 }
 
 slotmap::new_key_type! {
@@ -43,47 +71,47 @@ impl LayoutTree {
     pub fn new() -> LayoutTree {
         LayoutTree {
             tree: Tree::with_observer(Components::default()),
-            layout_roots: Default::default(),
-            layout_kinds: Default::default(),
         }
     }
 
     pub fn create_layout(&mut self) -> LayoutId {
-        self.create_layout_with_kind(LayoutKind::Tree)
+        self.create_layout_with_orientation(Orientation::Horizontal)
+    }
+
+    /// Creates a tree layout whose root splits along `orientation`.
+    pub fn create_layout_with_orientation(&mut self, orientation: Orientation) -> LayoutId {
+        self.create_layout_with_kind(LayoutKind::Tree, ContainerKind::from(orientation))
     }
 
     pub fn create_scroll_layout(&mut self) -> LayoutId {
-        self.create_layout_with_kind(LayoutKind::Scroll)
+        // A scroll layout is a row of columns, so its root is always
+        // horizontal regardless of the screen's shape.
+        self.create_layout_with_kind(LayoutKind::Scroll, ContainerKind::Horizontal)
     }
 
-    fn create_layout_with_kind(&mut self, kind: LayoutKind) -> LayoutId {
+    fn create_layout_with_kind(&mut self, kind: LayoutKind, root_kind: ContainerKind) -> LayoutId {
         let root = OwnedNode::new_root_in(&mut self.tree, "layout_root");
-        let id = self.layout_roots.insert(root);
-        self.layout_kinds.insert(id, kind);
-        if kind == LayoutKind::Scroll {
-            self.tree
-                .data
-                .size
-                .set_kind(self.layout_roots[id].id(), ContainerKind::Horizontal);
-        }
+        let id = self.tree.data.layout_roots.insert(root);
+        self.tree.data.layout_kinds.insert(id, kind);
+        self.tree.data.size.set_kind(self.tree.data.layout_roots[id].id(), root_kind);
         id
     }
 
     pub fn remove_layout(&mut self, layout: LayoutId) {
-        self.layout_roots.remove(layout).unwrap().remove(&mut self.tree);
-        self.layout_kinds.remove(layout);
+        self.tree.data.layout_roots.remove(layout).unwrap().remove(&mut self.tree);
+        self.tree.data.layout_kinds.remove(layout);
     }
 
     pub fn layouts(&self) -> impl ExactSizeIterator<Item = LayoutId> {
-        self.layout_roots.keys()
+        self.tree.data.layout_roots.keys()
     }
 
     pub fn root(&self, layout: LayoutId) -> NodeId {
-        self.layout_roots[layout].id()
+        self.tree.data.layout_roots[layout].id()
     }
 
     pub fn layout_kind(&self, layout: LayoutId) -> LayoutKind {
-        self.layout_kinds.get(layout).copied().unwrap_or_default()
+        self.tree.data.layout_kinds.get(layout).copied().unwrap_or_default()
     }
 
     pub fn is_scroll_layout(&self, layout: LayoutId) -> bool {
@@ -92,9 +120,9 @@ impl LayoutTree {
 
     /// Returns true if `node` is the root node of a scroll layout.
     fn is_scroll_root(&self, node: NodeId) -> bool {
-        for (layout_id, &kind) in &self.layout_kinds {
+        for (layout_id, &kind) in &self.tree.data.layout_kinds {
             if kind == LayoutKind::Scroll
-                && self.layout_roots.get(layout_id).map(|r| r.id()) == Some(node)
+                && self.tree.data.layout_roots.get(layout_id).map(|r| r.id()) == Some(node)
             {
                 return true;
             }
@@ -171,11 +199,11 @@ impl LayoutTree {
     }
 
     pub fn clone_layout(&mut self, layout: LayoutId) -> LayoutId {
-        let source_root = self.layout_roots[layout].id();
+        let source_root = self.tree.data.layout_roots[layout].id();
         let cloned = source_root.deep_copy(&mut self.tree).make_root("layout_root");
         let cloned_root = cloned.id();
-        let dest_layout = self.layout_roots.insert(cloned);
-        self.layout_kinds.insert(dest_layout, self.layout_kind(layout));
+        let dest_layout = self.tree.data.layout_roots.insert(cloned);
+        self.tree.data.layout_kinds.insert(dest_layout, self.layout_kind(layout));
         self.print_tree(layout);
         for (src, dest) in iter::zip(
             source_root.traverse_preorder(&self.tree.map),
@@ -229,6 +257,77 @@ impl LayoutTree {
                 self.tree.data.selection.select_locally(&self.tree.map, node);
             }
         }
+    }
+
+    /// Moves the child of `parent` at index `from` to index `to`, counting
+    /// children in their order after the move. Returns whether anything moved.
+    pub fn move_child(&mut self, parent: NodeId, from: usize, to: usize) -> bool {
+        let map = &self.tree.map;
+        if !map.contains(parent) {
+            return false;
+        }
+        let Some(node) = parent.children(map).nth(from) else {
+            return false;
+        };
+        let others: Vec<_> = parent.children(map).filter(|&c| c != node).collect();
+        let to = to.min(others.len());
+        if to == from {
+            return false;
+        }
+        let is_selection = self.tree.data.selection.last_selection(map, parent) == Some(node);
+        if to == 0 {
+            node.detach(&mut self.tree).insert_before(others[0]);
+        } else {
+            node.detach(&mut self.tree).insert_after(others[to - 1]);
+        }
+        if is_selection {
+            self.tree.data.selection.set_last_selection(&self.tree.map, node);
+        }
+        true
+    }
+
+    /// Moves the tab showing `tab` to the position of the tab showing `onto`,
+    /// in the innermost group that shows the two windows in different tabs.
+    /// Returns whether anything moved.
+    pub fn move_tab(&mut self, layout: LayoutId, tab: WindowId, onto: WindowId) -> bool {
+        match self.tab_move(layout, tab, onto) {
+            Some((group, from, to)) => self.move_child(group, from, to),
+            None => false,
+        }
+    }
+
+    /// Returns whether [`Self::move_tab`] would move anything.
+    pub fn can_move_tab(&self, layout: LayoutId, tab: WindowId, onto: WindowId) -> bool {
+        self.tab_move(layout, tab, onto).is_some()
+    }
+
+    /// The group, and the old and new index of its child, for a `move_tab`.
+    fn tab_move(
+        &self,
+        layout: LayoutId,
+        tab: WindowId,
+        onto: WindowId,
+    ) -> Option<(NodeId, usize, usize)> {
+        let map = &self.tree.map;
+        let tab = self.window_node(layout, tab)?;
+        let onto = self.window_node(layout, onto)?;
+        // The group is the first ancestor the two windows share, and its tabs
+        // are the children the windows are under.
+        let onto_ancestors: Vec<_> = onto.ancestors(map).collect();
+        let mut tab_child = tab;
+        let (group, onto_child) = loop {
+            let parent = tab_child.parent(map)?;
+            if let Some(depth) = onto_ancestors.iter().position(|&n| n == parent) {
+                break (parent, onto_ancestors[depth.checked_sub(1)?]);
+            }
+            tab_child = parent;
+        };
+        if !self.container_kind(group).is_group() {
+            return None;
+        }
+        let index_of = |child| group.children(map).position(|c| c == child);
+        let (from, to) = (index_of(tab_child)?, index_of(onto_child)?);
+        (from != to).then_some((group, from, to))
     }
 
     #[allow(dead_code)]
@@ -301,11 +400,11 @@ impl LayoutTree {
                     current.next();
                 }
                 (Some(des), None) => {
-                    self.add_window_under(layout, root, *des);
+                    self.add_window_under(layout, self.root(layout), *des);
                     desired.next();
                 }
                 (Some(des), Some((cur, _))) if des < cur => {
-                    self.add_window_under(layout, root, *des);
+                    self.add_window_under(layout, self.root(layout), *des);
                     desired.next();
                 }
                 (_, Some((_, node))) => {
@@ -333,6 +432,15 @@ impl LayoutTree {
 
     pub fn window_at(&self, node: NodeId) -> Option<WindowId> {
         self.tree.data.window.at(node)
+    }
+
+    pub fn selected_window_under(&self, mut node: NodeId) -> Option<WindowId> {
+        loop {
+            if let Some(wid) = self.window_at(node) {
+                return Some(wid);
+            }
+            node = self.tree.data.selection.last_selection(self.map(), node)?;
+        }
     }
 
     #[allow(dead_code)]
@@ -688,6 +796,18 @@ impl LayoutTree {
         self.tree.data.size.last_ungrouped_kind(node)
     }
 
+    /// Gives every node under `node` the same size as its siblings, so each
+    /// container divides its space evenly.
+    pub fn balance(&mut self, node: NodeId) {
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            for child in node.children(&self.tree.map) {
+                self.tree.data.size.set_weight(child, 1.0, &self.tree.map);
+                stack.push(child);
+            }
+        }
+    }
+
     pub fn set_container_kind(&mut self, node: NodeId, kind: ContainerKind) {
         self.tree.data.size.set_kind(node, kind);
     }
@@ -717,9 +837,9 @@ impl LayoutTree {
                 new_parent
             } else {
                 // New root.
-                let layout_root = self.layout_roots.get_mut(layout).unwrap();
-                layout_root.replace(self.tree.mk_node()).push_back(layout_root.id());
-                layout_root.id()
+                let new_root = self.root(layout).wrap_root(&mut self.tree);
+                *self.tree.data.layout_roots[layout] = new_root;
+                new_root
             };
             self.tree.data.selection.select_locally(&self.tree.map, node);
             new_parent
@@ -800,6 +920,40 @@ impl LayoutTree {
         }
         self.apply_resize(resizing_node, sibling, parent, delta / px_per_weight);
         true
+    }
+
+    /// Grows or shrinks `node` along whichever axis the nearest container
+    /// that lays its children out uses, so one key works for both a row and
+    /// a column.
+    ///
+    /// The space always comes from the neighbor after `node`, falling back
+    /// to the one before it when `node` is last. A node in the middle of a
+    /// row therefore always moves its right edge, rather than picking the
+    /// side with more room: which neighbor is larger changes as the layout
+    /// changes, so choosing by size would move a different edge on each
+    /// press.
+    pub fn resize_smart(&mut self, node: NodeId, screen_ratio: f64) -> bool {
+        // Space is divided within a group's parent, not the group, so skip
+        // past any group the node is inside of.
+        let Some(kind) = node
+            .ancestors(&self.tree.map)
+            .skip(1)
+            .map(|container| self.tree.data.size.kind(container))
+            .find(|kind| !kind.is_group())
+        else {
+            return false;
+        };
+        let (forward, back) = match kind.orientation() {
+            Orientation::Horizontal => (Direction::Right, Direction::Left),
+            Orientation::Vertical => (Direction::Down, Direction::Up),
+        };
+        // Prefer the neighbor past the node's far edge, but fall back to the
+        // near one.
+        if self.resize_target(node, forward).is_some() {
+            self.resize(node, screen_ratio, forward)
+        } else {
+            self.resize(node, screen_ratio, back)
+        }
     }
 
     pub fn resize(&mut self, node: NodeId, screen_ratio: f64, direction: Direction) -> bool {
@@ -948,7 +1102,7 @@ impl LayoutTree {
 
 impl Drop for LayoutTree {
     fn drop(&mut self) {
-        for (_, node) in self.layout_roots.drain() {
+        for (_, node) in self.tree.data.layout_roots.drain() {
             // It's okay to skip removing these, since we're dropping the map too.
             mem::forget(node);
         }
@@ -957,12 +1111,20 @@ impl Drop for LayoutTree {
 
 /// The components of our data model own slices of information attached to every
 /// node.
+///
+/// They also own the root and kind of each layout, so that culling can replace
+/// the root of a layout when a node is removed.
 #[derive(Default, Serialize, Deserialize)]
 struct Components {
     selection: Selection,
     #[serde(alias = "layout")]
     size: Size,
     window: Window,
+    // The layouts are serialized by `LayoutTree`.
+    #[serde(skip)]
+    layout_roots: slotmap::SlotMap<LayoutId, OwnedNode>,
+    #[serde(skip)]
+    layout_kinds: slotmap::SecondaryMap<LayoutId, LayoutKind>,
 }
 
 #[derive(Copy, Clone)]
@@ -990,6 +1152,56 @@ impl Components {
         self.size.handle_event(map, event);
         self.window.handle_event(map, event);
     }
+
+    /// Replace the parent of `node` with `node`, if it's the only child.
+    /// Returns whether it was replaced.
+    ///
+    /// A root is only replaced by a non-empty container, and never in a scroll
+    /// layout, whose root's children are its columns. A group replacing the
+    /// root keeps the root's orientation.
+    fn promote(tree: &mut Tree<Self>, node: NodeId) -> bool {
+        let Some(parent) = node.parent(&tree.map) else {
+            return false;
+        };
+        if parent.only_child(&tree.map) != Some(node) {
+            return false;
+        }
+        if parent.parent(&tree.map).is_some() {
+            node.detach(tree)
+                .insert_after(parent)
+                .with(|node_id, tree| {
+                    // Assume the size of the parent before culling it.
+                    tree.data.size.assume_size_of(node_id, parent, &tree.map)
+                })
+                // Notify that the node was removed; this will cull the parent.
+                .finish();
+            return true;
+        }
+        if node.first_child(&tree.map).is_none() {
+            return false;
+        }
+        let Some(layout) = tree.data.layout_of_root(parent) else {
+            return false;
+        };
+        if tree.data.layout_kinds.get(layout) == Some(&LayoutKind::Scroll) {
+            return false;
+        }
+        let root_was_selected = tree.data.selection.current_selection(parent) == parent;
+        tree.data.size.assume_orientation_of(node, parent);
+        *tree.data.layout_roots[layout] = parent.replace_root_with_only_child(tree);
+        if root_was_selected {
+            tree.data.selection.select(&tree.map, node);
+        }
+        true
+    }
+
+    /// Returns the layout whose root is `node`.
+    fn layout_of_root(&self, node: NodeId) -> Option<LayoutId> {
+        self.layout_roots
+            .iter()
+            .find(|(_, root)| root.id() == node)
+            .map(|(layout, _)| layout)
+    }
 }
 
 impl tree::Observer for Components {
@@ -1005,26 +1217,26 @@ impl tree::Observer for Components {
         self.dispatch_event(map, TreeEvent::RemovingFromParent(node))
     }
 
+    /// Cull `parent` after one of its children was removed.
+    ///
+    /// An empty node is removed, which culls its own parent in turn. An empty
+    /// root is reset instead, so there's no group bar.
+    ///
+    /// A node left with one child is collapsed with [`Self::promote`]. Each
+    /// promotion of `parent` deletes one redundant single-child container above
+    /// it, so the loop collapses a whole chain of them, and it carries `parent`
+    /// up to the root, where the root can be replaced. Where `parent` stops,
+    /// its own child replaces it if `promote` allows.
     fn removed_child(tree: &mut Tree<Self>, parent: NodeId) {
-        // Decide whether to cull the parent node (which must be a container).
-        if parent.parent(&tree.map).is_none() {
-            // Don't cull the root node, which would require extra bookkeeping.
-            return;
-        }
         if parent.is_empty(&tree.map) {
-            parent.detach(tree).remove();
-        } else if parent.first_child(&tree.map) == parent.last_child(&tree.map) {
-            // Promote the only remaining child of the parent node.
-            let child = parent.first_child(&tree.map).unwrap();
-            child
-                .detach(tree)
-                .insert_after(parent)
-                .with(|child_id, tree| {
-                    // Assume the size of the parent before culling it.
-                    tree.data.size.assume_size_of(child_id, parent, &tree.map)
-                })
-                // Notify that the child was removed; this will cull the parent.
-                .finish();
+            if parent.parent(&tree.map).is_none() {
+                tree.data.size.reset_layout(parent);
+            } else {
+                parent.detach(tree).remove();
+            }
+        } else if let Some(child) = parent.only_child(&tree.map) {
+            while Self::promote(tree, parent) {}
+            Self::promote(tree, child);
         }
     }
 
@@ -1037,12 +1249,14 @@ impl tree::Observer for Components {
 mod tests {
     use std::collections::BTreeMap;
 
+    use expect_test::expect;
     use objc2_core_foundation::{CGPoint, CGSize};
     use pretty_assertions::assert_eq;
 
     use super::*;
-    use crate::actor::app::pid_t;
     use crate::model::LayoutTree;
+    use crate::sys::app::pid_t;
+    use crate::testing::scene::Scene;
 
     fn w(pid: pid_t, idx: u32) -> WindowId {
         WindowId::new(pid, idx)
@@ -1373,6 +1587,85 @@ mod tests {
     }
 
     #[test]
+    fn move_child() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let group = tree.add_container(root, ContainerKind::Tabbed);
+        let a = tree.add_window_under(layout, group, WindowId::new(1, 1));
+        let b = tree.add_window_under(layout, group, WindowId::new(1, 2));
+        let c = tree.add_window_under(layout, group, WindowId::new(1, 3));
+        tree.select(b);
+
+        assert!(tree.move_child(group, 0, 2));
+        tree.assert_children_are([b, c, a], group);
+        assert_eq!(b, tree.selection(layout));
+
+        assert!(tree.move_child(group, 0, 1));
+        tree.assert_children_are([c, b, a], group);
+        assert_eq!(b, tree.selection(layout));
+
+        assert!(tree.move_child(group, 2, 0));
+        tree.assert_children_are([a, c, b], group);
+        assert_eq!(b, tree.selection(layout));
+
+        // Out of range indices.
+        assert!(tree.move_child(group, 0, 10));
+        tree.assert_children_are([c, b, a], group);
+        assert!(!tree.move_child(group, 3, 0));
+        assert!(!tree.move_child(group, 1, 1));
+        tree.assert_children_are([c, b, a], group);
+        assert_eq!(b, tree.selection(layout));
+
+        // With the group itself selected, it keeps showing the moved child.
+        tree.select(group);
+        assert!(tree.move_child(group, 1, 2));
+        tree.assert_children_are([c, a, b], group);
+        assert_eq!(group, tree.selection(layout));
+        assert_eq!(
+            Some(b),
+            tree.tree.data.selection.last_selection(tree.map(), group)
+        );
+    }
+
+    #[test]
+    fn move_tab() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let wid = |idx| WindowId::new(1, idx);
+        let outer = tree.add_container(root, ContainerKind::Tabbed);
+        let a = tree.add_window_under(layout, outer, wid(1));
+        let inner = tree.add_container(outer, ContainerKind::Stacked);
+        let b = tree.add_window_under(layout, inner, wid(2));
+        let c = tree.add_window_under(layout, inner, wid(3));
+        let d = tree.add_window_under(layout, outer, wid(4));
+        let e = tree.add_window_under(layout, root, wid(5));
+
+        // Windows in the same group move within it.
+        assert!(tree.move_tab(layout, wid(3), wid(2)));
+        tree.assert_children_are([c, b], inner);
+        tree.assert_children_are([a, inner, d], outer);
+
+        // A window in a nested group moves the tab that shows it.
+        assert!(tree.move_tab(layout, wid(2), wid(1)));
+        tree.assert_children_are([inner, a, d], outer);
+        assert!(tree.move_tab(layout, wid(4), wid(3)));
+        tree.assert_children_are([d, inner, a], outer);
+        tree.assert_children_are([c, b], inner);
+
+        // Nothing moves onto itself, between windows that only share a
+        // container that isn't a group, or for a window not in the layout.
+        assert!(tree.can_move_tab(layout, wid(1), wid(4)));
+        assert!(!tree.can_move_tab(layout, wid(1), wid(1)));
+        assert!(!tree.move_tab(layout, wid(1), wid(1)));
+        assert!(!tree.move_tab(layout, wid(1), wid(5)));
+        assert!(!tree.move_tab(layout, wid(1), wid(9)));
+        tree.assert_children_are([outer, e], root);
+        tree.assert_children_are([d, inner, a], outer);
+    }
+
+    #[test]
     fn move_node_removes_unnecessary_containers() {
         let mut tree = LayoutTree::new();
         let layout = tree.create_layout();
@@ -1448,11 +1741,128 @@ mod tests {
         tree.assert_children_are([a1, a3], root);
     }
 
+    #[test]
+    fn root_left_with_one_container_is_replaced_by_it() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let group = tree.add_container(root, ContainerKind::Stacked);
+        let a = tree.add_window_under(layout, group, WindowId::new(1, 1));
+        let b = tree.add_window_under(layout, group, WindowId::new(1, 2));
+        tree.add_window_under(layout, root, WindowId::new(2, 1));
+
+        tree.remove_window(WindowId::new(2, 1));
+        assert_eq!(tree.root(layout), group);
+        tree.assert_children_are([a, b], group);
+        assert_eq!(tree.container_kind(group), ContainerKind::Stacked);
+    }
+
+    #[test]
+    fn container_is_kept_over_its_parent() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let group = tree.add_container(root, ContainerKind::Stacked);
+        let a = tree.add_window_under(layout, group, WindowId::new(1, 1));
+        tree.add_window_under(layout, group, WindowId::new(1, 2));
+
+        tree.remove_window(WindowId::new(1, 2));
+        assert_eq!(tree.root(layout), group);
+        tree.assert_children_are([a], group);
+    }
+
+    #[test]
+    fn group_replacing_root_keeps_root_orientation() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout_with_orientation(Orientation::Vertical);
+        let root = tree.root(layout);
+        let group = tree.add_container(root, ContainerKind::Stacked);
+        tree.add_window_under(layout, group, WindowId::new(1, 1));
+        tree.add_window_under(layout, root, WindowId::new(2, 1));
+
+        tree.remove_window(WindowId::new(2, 1));
+        assert_eq!(tree.root(layout), group);
+        tree.remove_window(WindowId::new(1, 1));
+        assert_eq!(tree.container_kind(group), ContainerKind::Vertical);
+    }
+
+    #[test]
+    fn replacing_selected_root_selects_new_root() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let group = tree.add_container(root, ContainerKind::Vertical);
+        let a = tree.add_window_under(layout, group, WindowId::new(1, 1));
+        tree.add_window_under(layout, root, WindowId::new(2, 1));
+        tree.select(a);
+        tree.select(root);
+        assert_eq!(tree.selection(layout), root);
+
+        tree.remove_window(WindowId::new(2, 1));
+        assert_eq!(tree.selection(layout), group);
+    }
+
+    #[test]
+    fn set_windows_for_app_adds_to_current_root() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let group = tree.add_container(root, ContainerKind::Stacked);
+        let a = tree.add_window_under(layout, group, WindowId::new(1, 1));
+        tree.add_window_under(layout, root, WindowId::new(1, 2));
+
+        tree.set_windows_for_app(layout, 1, vec![WindowId::new(1, 1), WindowId::new(1, 3)]);
+        assert_eq!(tree.root(layout), group);
+        let d = tree.window_node(layout, WindowId::new(1, 3)).unwrap();
+        tree.assert_children_are([a, d], group);
+    }
+
+    #[test]
+    fn scroll_root_is_not_replaced() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_scroll_layout();
+        let a = tree.add_window_to_scroll_column(layout, WindowId::new(1, 1), true);
+        tree.add_window_to_scroll_column(layout, WindowId::new(2, 1), true);
+        let column = tree.column_of(layout, a).unwrap();
+
+        tree.remove_window(WindowId::new(2, 1));
+        assert_eq!(tree.columns(layout), vec![column]);
+        tree.assert_children_are([a], column);
+    }
+
+    #[test]
+    fn remove_last_window_resets_root() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        tree.set_container_kind(root, ContainerKind::Stacked);
+        tree.add_window_under(layout, root, WindowId::new(1, 1));
+
+        tree.remove_window(WindowId::new(1, 1));
+        assert_eq!(tree.container_kind(root), ContainerKind::Horizontal);
+    }
+
+    #[test]
+    fn remove_last_window_keeps_the_root_orientation() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout_with_orientation(Orientation::Vertical);
+        let root = tree.root(layout);
+        tree.set_container_kind(root, ContainerKind::Stacked);
+        tree.add_window_under(layout, root, WindowId::new(1, 1));
+
+        tree.remove_window(WindowId::new(1, 1));
+        assert_eq!(tree.container_kind(root), ContainerKind::Vertical);
+    }
+
     fn rect(x: i32, y: i32, w: i32, h: i32) -> CGRect {
         CGRect::new(
             CGPoint::new(f64::from(x), f64::from(y)),
             CGSize::new(f64::from(w), f64::from(h)),
         )
+    }
+
+    fn scene(tree: &LayoutTree, layout: LayoutId, screen: CGRect) -> Scene {
+        Scene::of(screen, tree.calculate_layout(layout, screen, &Config::default()))
     }
 
     #[track_caller]
@@ -1522,14 +1932,66 @@ mod tests {
     }
 
     #[test]
+    fn balance() {
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let a1 = tree.add_window_under(layout, root, WindowId::new(1, 1));
+        let a2 = tree.add_container(root, ContainerKind::Vertical);
+        let b1 = tree.add_window_under(layout, a2, WindowId::new(2, 1));
+        let _b2 = tree.add_window_under(layout, a2, WindowId::new(2, 2));
+        let screen = rect(0, 0, 1000, 1000);
+
+        // Skew both levels of the tree.
+        tree.resize(a1, 0.2, Direction::Right);
+        tree.resize(b1, 0.2, Direction::Down);
+        expect![[r#"
+            ┌────────────────┬──────┐
+            │ a1             │ b1   │
+            │                │      │
+            │                │      │
+            │                │      │
+            │                │      │
+            │                │      │
+            │                │      │
+            │                ├──────┤
+            │                │ b2   │
+            │                │      │
+            │                │      │
+            └────────────────┴──────┘
+        "#]]
+        .assert_eq(&scene(&tree, layout, screen).draw());
+
+        // Balancing the root evens out the nested container too.
+        tree.balance(root);
+        let scene = scene(&tree, layout, screen);
+        scene.assert("a1").same_width_as("b1");
+        scene.assert("b1").above("b2").same_size_as("b2");
+    }
+
+    #[test]
+    fn resize_smart_resizes_the_group_a_window_is_in() {
+        // ┌─────────┬─────┐
+        // │ b1 / b2 │ a1  │
+        // └─────────┴─────┘
+        let mut tree = LayoutTree::new();
+        let layout = tree.create_layout();
+        let root = tree.root(layout);
+        let group = tree.add_container(root, ContainerKind::Tabbed);
+        let b1 = tree.add_window_under(layout, group, WindowId::new(2, 1));
+        let _b2 = tree.add_window_under(layout, group, WindowId::new(2, 2));
+        tree.add_window_under(layout, root, WindowId::new(1, 1));
+        let screen = rect(0, 0, 1000, 1000);
+        scene(&tree, layout, screen).assert("b1").left_of("a1").same_width_as("a1");
+
+        // The window can't be resized within its group, so its group grows.
+        assert!(tree.resize_smart(b1, 0.2));
+        let scene = scene(&tree, layout, screen);
+        scene.assert("b1").same_size_as("b2").wider_than("a1", 400.0);
+    }
+
+    #[test]
     fn resize() {
-        // ┌─────┬─────┬─────┐
-        // │     │ b1  │     │
-        // │     +─────+     │
-        // │ a1  │c1│c2│  a3 │
-        // │     +─────+     │
-        // │     │ b3  │     │
-        // └─────┴─────┴─────┘
         let mut tree = LayoutTree::new();
         let layout = tree.create_layout();
         let root = tree.root(layout);
@@ -1544,15 +2006,23 @@ mod tests {
         let screen = rect(0, 0, 3000, 3000);
         let config = &Config::default();
 
-        let orig = vec![
-            (WindowId::new(1, 1), rect(0, 0, 1000, 3000)),
-            (WindowId::new(2, 1), rect(1000, 0, 1000, 1000)),
-            (WindowId::new(3, 1), rect(1000, 1000, 500, 1000)),
-            (WindowId::new(3, 2), rect(1500, 1000, 500, 1000)),
-            (WindowId::new(2, 3), rect(1000, 2000, 1000, 1000)),
-            (WindowId::new(1, 3), rect(2000, 0, 1000, 3000)),
-        ];
-        assert_frames_are(tree.calculate_layout(layout, screen, config), orig.clone());
+        let orig = tree.calculate_layout(layout, screen, config);
+        expect![[r#"
+            ┌───────┬───────┬───────┐
+            │ a1    │ b1    │ a3    │
+            │       │       │       │
+            │       │       │       │
+            │       ├───┬───┤       │
+            │       │ c1│ c2│       │
+            │       │   │   │       │
+            │       │   │   │       │
+            │       ├───┴───┤       │
+            │       │ b3    │       │
+            │       │       │       │
+            │       │       │       │
+            └───────┴───────┴───────┘
+        "#]]
+        .assert_eq(&scene(&tree, layout, screen).draw());
 
         // We may want to have a mode that adjusts sizes so that only the
         // requested edge is resized. Notice that the width is redistributed
@@ -1629,13 +2099,6 @@ mod tests {
 
     #[test]
     fn set_frame_from_resize() {
-        // ┌─────┬─────┬─────┐
-        // │     │ b1  │     │
-        // │     +─────+     │
-        // │ a1  │c1│c2│  a3 │
-        // │     +─────+     │
-        // │     │ b3  │     │
-        // └─────┴─────┴─────┘
         let mut tree = LayoutTree::new();
         let layout = tree.create_layout();
         let root = tree.root(layout);
@@ -1651,15 +2114,10 @@ mod tests {
         let config = &Config::default();
         println!("{}", tree.draw_tree(layout));
 
-        let orig = vec![
-            (WindowId::new(1, 1), rect(0, 0, 1000, 3000)),
-            (WindowId::new(2, 1), rect(1000, 0, 1000, 1000)),
-            (WindowId::new(3, 1), rect(1000, 1000, 500, 1000)),
-            (WindowId::new(3, 2), rect(1500, 1000, 500, 1000)),
-            (WindowId::new(2, 3), rect(1000, 2000, 1000, 1000)),
-            (WindowId::new(1, 3), rect(2000, 0, 1000, 3000)),
-        ];
-        assert_frames_are(tree.calculate_layout(layout, screen, config), orig.clone());
+        let orig = tree.calculate_layout(layout, screen, config);
+        let scene = scene(&tree, layout, screen);
+        scene.assert("a1").left_of("b1").same_width_as("b1").same_width_as("a3");
+        scene.assert("c1").below("b1").above("b3").same_size_as("c2");
 
         // Moves should be rejected and ignored.
         tree.set_frame_from_resize(
