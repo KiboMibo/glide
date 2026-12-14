@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.2.19-kibo.1](https://github.com/KiboMibo/glide/compare/v0.2.16-kibo.1...v0.2.19-kibo.1) (2026-12-14)
+
+Fork release on top of Glide 0.2.19. Brings in everything from upstream 0.2.18
+and 0.2.19 — left/right modifier key bindings, the Secure Input warning, group
+bar spacing, Liquid Glass, and interactive tabs, log rotation, and fixes for
+Mission Control, focus-follows-mouse, and group bar visibility — and keeps the
+fork's scratchpads, desktop assignment, and scroll layout gestures.
+
+### Features
+
+* Show and hide apps as scratchpads with `toggle_scratchpad`, and move an app's windows to a desktop when they open with `space = N` in a window rule (fork)
+* Swipe gestures and fast smooth scrolling in the experimental scroll layout (fork)
+* Scratchpad moves wait for Mission Control to exit instead of placing windows mid-overview (fork)
+* Install with Homebrew: `brew install --cask KiboMibo/tap/glide-kibo`
+
+### Notes
+
+* The builds are ad-hoc signed and not notarized. The self-updater added in
+  0.2.16 only installs official releases, so it stays off in fork builds;
+  update with `brew upgrade --cask glide-kibo` instead.
+
 ## [0.2.19](https://github.com/tmandry/glide/compare/v0.2.18...v0.2.19) (2026-12-09)
 
 This release adds left/right modifier key bindings, a menu bar warning when
